@@ -1,0 +1,114 @@
+#version 450
+
+// Separable bilateral depth filter, vertical pass.
+// See ssfr_filter_x.comp for the rationale behind the shared-memory tile and
+// linear view-Z range weighting. This file is the vertical twin.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D inputDepth;
+layout(binding = 1, r32f) uniform writeonly image2D outputDepth;
+
+layout(binding = 2) uniform SSFRUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 invProj;
+    mat4 invView;
+    float pointScale;
+    float particleRadius;
+    float thicknessScale;
+    uint filterRadius;
+    float depthSigma;
+    vec2 invScreenSize;
+    vec2 pad0;
+    vec4 foamParams0;
+    vec4 foamParams1;
+    vec4 pbfParams0;
+    vec4 pbfColorAtten;
+    uvec4 ssfrRaymarchU0;
+    vec4 ssfrRaymarchF0;
+    vec4 pbfCaustics0;
+    vec4 pbfCausticsIor;
+} ubo;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 baseCoord;
+} pc;
+
+const int GROUP = 8;
+const int MAX_RADIUS = 16;                    // must match host-side clamp
+const int TILE_W = GROUP;                     // 8
+const int TILE_H = GROUP + 2 * MAX_RADIUS;    // 40
+const int TILE_TOTAL = TILE_W * TILE_H;       // 320
+const int THREADS = GROUP * GROUP;            // 64
+const int LOADS_PER_THREAD = (TILE_TOTAL + THREADS - 1) / THREADS;  // 5
+
+shared float sDepth[TILE_H][TILE_W];
+shared float sViewZ[TILE_H][TILE_W];
+
+float linearizeViewZ(float depth01) {
+    vec4 v = ubo.invProj * vec4(0.0, 0.0, depth01, 1.0);
+    return v.z / max(abs(v.w), 1e-6);
+}
+
+void main() {
+    ivec2 size = imageSize(outputDepth);
+    ivec2 groupBase = ivec2(gl_WorkGroupID.xy) * ivec2(GROUP) + pc.baseCoord;
+    ivec2 tileOrigin = groupBase - ivec2(0, MAX_RADIUS);
+
+    uint tid = gl_LocalInvocationIndex;
+    for (int k = 0; k < LOADS_PER_THREAD; ++k) {
+        int idx = int(tid) + k * THREADS;
+        if (idx >= TILE_TOTAL) break;
+        int ly = idx / TILE_W;
+        int lx = idx - ly * TILE_W;
+        ivec2 src = tileOrigin + ivec2(lx, ly);
+        src = clamp(src, ivec2(0), size - ivec2(1));
+        float d = texelFetch(inputDepth, src, 0).r;
+        sDepth[ly][lx] = d;
+        sViewZ[ly][lx] = linearizeViewZ(d);
+    }
+    barrier();
+
+    ivec2 outCoord = groupBase + ivec2(gl_LocalInvocationID.xy);
+    if (outCoord.x >= size.x || outCoord.y >= size.y) return;
+
+    int col = int(gl_LocalInvocationID.x);
+    int centerRow = int(gl_LocalInvocationID.y) + MAX_RADIUS;
+
+    float centerDepth = sDepth[centerRow][col];
+    if (centerDepth >= 0.99999) {
+        imageStore(outputDepth, outCoord, vec4(centerDepth, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    int r = min(int(ubo.filterRadius), MAX_RADIUS);
+    float sigmaSpatial = max(float(r) * 0.5, 1.0);
+    float invSigmaSpatial2 = 1.0 / (sigmaSpatial * sigmaSpatial);
+
+    float viewZCenter = sViewZ[centerRow][col];
+    float sigmaViewZ = ubo.depthSigma * max(abs(viewZCenter), 0.1) * 1.5;
+    float invSigmaZ2 = 1.0 / max(sigmaViewZ * sigmaViewZ, 1e-8);
+
+    float sumW = 0.0;
+    float sumD = 0.0;
+
+    for (int dy = -r; dy <= r; ++dy) {
+        int sy = centerRow + dy;
+        float d = sDepth[sy][col];
+        if (d >= 0.99999) continue;
+
+        float viewZ = sViewZ[sy][col];
+        float dz = viewZ - viewZCenter;
+
+        float wS = exp(-0.5 * float(dy * dy) * invSigmaSpatial2);
+        float wR = exp(-0.5 * dz * dz * invSigmaZ2);
+        float w = wS * wR;
+
+        sumW += w;
+        sumD += w * d;
+    }
+
+    float outD = (sumW > 1e-6) ? (sumD / sumW) : centerDepth;
+    imageStore(outputDepth, outCoord, vec4(outD, 0.0, 0.0, 0.0));
+}

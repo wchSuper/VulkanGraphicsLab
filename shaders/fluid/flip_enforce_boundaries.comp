@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uvec3 res = grid.resolution.xyz;
+    uint N = res.x * res.y * res.z;
+    if (idx >= N) return;
+
+    vec4 gv = gridVel[idx];
+    if (gv.w == 0.0) return;
+
+    uint x = idx % res.x;
+    uint y = (idx / res.x) % res.y;
+    uint z = idx / (res.x * res.y);
+
+    vec3 v = gv.xyz;
+
+    if (x == 0u) v.x = 0.0;
+    if (x + 1u >= res.x) v.x = 0.0;
+    if (y == 0u) v.y = 0.0;
+    if (y + 1u >= res.y) v.y = 0.0;
+    if (z == 0u) v.z = 0.0;
+    if (z + 1u >= res.z) v.z = 0.0;
+
+    gridVel[idx] = vec4(v, gv.w);
+}

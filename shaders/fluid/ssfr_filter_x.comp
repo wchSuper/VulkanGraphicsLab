@@ -1,0 +1,133 @@
+#version 450
+
+// Separable bilateral depth filter, horizontal pass.
+//
+// Optimizations over the previous version:
+//  1. Shared-memory tile: each workgroup cooperatively loads the wider input
+//     strip it needs (8 + 2*MAX_RADIUS pixels wide) into shared memory once,
+//     then every thread's 2r+1 taps read from shared memory instead of hitting
+//     the texture 2r+1 times. For r=6 this is ~5x fewer global memory reads.
+//  2. Range weight now operates on linear view-space Z (meters) instead of
+//     raw NDC depth. This removes the old `distanceFactor` hack and gives
+//     consistent smoothing whether the fluid is 1 m or 20 m away.
+//  3. `texelFetch` replaces `texture()` so we don't pre-blur depth through the
+//     hardware bilinear unit before bilaterally filtering it.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D inputDepth;
+layout(binding = 1, r32f) uniform writeonly image2D outputDepth;
+
+layout(binding = 2) uniform SSFRUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 invProj;
+    mat4 invView;
+    float pointScale;
+    float particleRadius;
+    float thicknessScale;
+    uint filterRadius;
+    float depthSigma;
+    vec2 invScreenSize;
+    vec2 pad0;
+    vec4 foamParams0;
+    vec4 foamParams1;
+    vec4 pbfParams0;
+    vec4 pbfColorAtten;
+    uvec4 ssfrRaymarchU0;
+    vec4 ssfrRaymarchF0;
+    vec4 pbfCaustics0;
+    vec4 pbfCausticsIor;
+} ubo;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 baseCoord;
+} pc;
+
+const int GROUP = 8;
+const int MAX_RADIUS = 16;                    // must match host-side clamp
+const int TILE_W = GROUP + 2 * MAX_RADIUS;    // 40
+const int TILE_H = GROUP;                     // 8
+const int TILE_TOTAL = TILE_W * TILE_H;       // 320
+const int THREADS = GROUP * GROUP;            // 64
+const int LOADS_PER_THREAD = (TILE_TOTAL + THREADS - 1) / THREADS;  // 5
+
+shared float sDepth[TILE_H][TILE_W];
+shared float sViewZ[TILE_H][TILE_W];
+
+float linearizeViewZ(float depth01) {
+    // For any perspective projection with w-division, view-space Z at NDC
+    // (0,0,depth01) is fully determined by the invProj matrix — we don't need
+    // the actual screen xy since z is independent of xy in perspective.
+    vec4 v = ubo.invProj * vec4(0.0, 0.0, depth01, 1.0);
+    return v.z / max(abs(v.w), 1e-6);
+}
+
+void main() {
+    ivec2 size = imageSize(outputDepth);
+    ivec2 groupBase = ivec2(gl_WorkGroupID.xy) * ivec2(GROUP) + pc.baseCoord;
+    ivec2 tileOrigin = groupBase - ivec2(MAX_RADIUS, 0);
+
+    // Cooperative tile load: each of the 64 threads loads up to LOADS_PER_THREAD
+    // taps. `texelFetch` avoids the bilinear pre-blur, and we clamp OOB so that
+    // boundary pixels replicate instead of reading garbage.
+    uint tid = gl_LocalInvocationIndex;
+    for (int k = 0; k < LOADS_PER_THREAD; ++k) {
+        int idx = int(tid) + k * THREADS;
+        if (idx >= TILE_TOTAL) break;
+        int ly = idx / TILE_W;
+        int lx = idx - ly * TILE_W;
+        ivec2 src = tileOrigin + ivec2(lx, ly);
+        src = clamp(src, ivec2(0), size - ivec2(1));
+        float d = texelFetch(inputDepth, src, 0).r;
+        sDepth[ly][lx] = d;
+        sViewZ[ly][lx] = linearizeViewZ(d);
+    }
+    barrier();
+
+    ivec2 outCoord = groupBase + ivec2(gl_LocalInvocationID.xy);
+    if (outCoord.x >= size.x || outCoord.y >= size.y) return;
+
+    int row = int(gl_LocalInvocationID.y);
+    int centerCol = int(gl_LocalInvocationID.x) + MAX_RADIUS;
+
+    float centerDepth = sDepth[row][centerCol];
+    if (centerDepth >= 0.99999) {
+        imageStore(outputDepth, outCoord, vec4(centerDepth, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    int r = min(int(ubo.filterRadius), MAX_RADIUS);
+    float sigmaSpatial = max(float(r) * 0.5, 1.0);
+    float invSigmaSpatial2 = 1.0 / (sigmaSpatial * sigmaSpatial);
+
+    // Range sigma in meters: scale the user-controlled `depthSigma` (formerly
+    // an NDC quantity that needed a 1/viewDistance hack) by the absolute view
+    // distance so it represents an actual world-space gap tolerance. Doing the
+    // comparison in view-Z removes the near/far asymmetry we had before.
+    float viewZCenter = sViewZ[row][centerCol];
+    float sigmaViewZ = ubo.depthSigma * max(abs(viewZCenter), 0.1) * 1.5;
+    float invSigmaZ2 = 1.0 / max(sigmaViewZ * sigmaViewZ, 1e-8);
+
+    float sumW = 0.0;
+    float sumD = 0.0;
+
+    for (int dx = -r; dx <= r; ++dx) {
+        int sx = centerCol + dx;
+        float d = sDepth[row][sx];
+        if (d >= 0.99999) continue;
+
+        float viewZ = sViewZ[row][sx];
+        float dz = viewZ - viewZCenter;
+
+        float wS = exp(-0.5 * float(dx * dx) * invSigmaSpatial2);
+        float wR = exp(-0.5 * dz * dz * invSigmaZ2);
+        float w = wS * wR;
+
+        sumW += w;
+        sumD += w * d;
+    }
+
+    float outD = (sumW > 1e-6) ? (sumD / sumW) : centerDepth;
+    imageStore(outputDepth, outCoord, vec4(outD, 0.0, 0.0, 0.0));
+}

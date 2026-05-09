@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 12) buffer FlipDiagnostics {
+    int minY;
+    int maxY;
+    uint maxVel;
+    uint maxDiv;
+    uint maxP;
+    uint particleCount;
+    uint pad0;
+    uint pad1;
+} diag;
+
+float readPressureFinal(uint idx) {
+    return (pc.pingpong == 0u) ? pressure0[idx] : pressure1[idx];
+}
+
+uint toUintScaledAbs(float v, float s) {
+    float a = abs(v);
+    if (isnan(a) || isinf(a)) return 0xffffffffu;
+    float x = a * s;
+    x = clamp(x, 0.0, 4294967295.0);
+    return uint(x + 0.5);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uvec3 res = grid.resolution.xyz;
+    uint N = res.x * res.y * res.z;
+    if (idx >= N) return;
+
+    vec4 gv = gridVel[idx];
+    if (gv.w == 0.0) return;
+
+    float speed = length(gv.xyz);
+    uint vScaled = toUintScaledAbs(speed, 1000.0);
+    atomicMax(diag.maxVel, vScaled);
+
+    if (gv.w > 0.0) {
+        uint divScaled = toUintScaledAbs(divergence[idx], 1000.0);
+        atomicMax(diag.maxDiv, divScaled);
+
+        float p = readPressureFinal(idx);
+        uint pScaled = toUintScaledAbs(p, 1000.0);
+        atomicMax(diag.maxP, pScaled);
+    }
+}

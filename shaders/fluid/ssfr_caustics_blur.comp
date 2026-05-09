@@ -1,0 +1,64 @@
+#version 450
+
+// PBF-style separable Gaussian blur for accumulated caustics.  Reference:
+//   PositionBasedFluids/src/renderer/shader/sceneWithCaustics/spatialBlur.comp
+//
+// A separable 1D Gaussian is applied: horizontal pass reads uInput and
+// writes uOutput, then the caller swaps the bindings and does a
+// vertical pass.  PBF runs the horizontal+vertical pair three times to
+// smooth hard per-splat edges into continuous caustic curves.
+//
+// The PBF reference contains an indexing bug in its 7-weight array
+// (weights[0..3] gives [c, ±1 same, ±2 wrong, ±3]); the correctly
+// symmetric radius-3 Gaussian used here has one center weight and
+// three "distance" weights, each applied to both +i and -i offsets.
+// Coefficients are normalised Gaussian-ish weights so that one full
+// separable pass preserves total energy (sum = 1).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly  image2D uInput;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uOutput;
+
+layout(push_constant) uniform PC {
+    ivec2 textureSize;
+    int   horizontal;   // 1 = sample along X, 0 = sample along Y
+    int   pad0;
+} pc;
+
+const int kernelRadius = 3;
+// PBF-documented radius-3 weights, indexed by |distance|.  Sum with
+// mirrored offsets: w0 + 2*(w1 + w2 + w3) = 0.2283 + 2*0.3859 ~= 1.0
+const float weights[4] = float[](
+    0.228348,   // center
+    0.209325,   // ±1
+    0.129395,   // ±2
+    0.047094    // ±3
+);
+
+void main() {
+    ivec2 coords = ivec2(gl_GlobalInvocationID.xy);
+    if (coords.x >= pc.textureSize.x || coords.y >= pc.textureSize.y) {
+        return;
+    }
+
+    vec4 accum = imageLoad(uInput, coords) * weights[0];
+
+    if (pc.horizontal == 1) {
+        for (int i = 1; i <= kernelRadius; ++i) {
+            ivec2 p1 = ivec2(clamp(coords.x + i, 0, pc.textureSize.x - 1), coords.y);
+            ivec2 p2 = ivec2(clamp(coords.x - i, 0, pc.textureSize.x - 1), coords.y);
+            accum += imageLoad(uInput, p1) * weights[i];
+            accum += imageLoad(uInput, p2) * weights[i];
+        }
+    } else {
+        for (int i = 1; i <= kernelRadius; ++i) {
+            ivec2 p1 = ivec2(coords.x, clamp(coords.y + i, 0, pc.textureSize.y - 1));
+            ivec2 p2 = ivec2(coords.x, clamp(coords.y - i, 0, pc.textureSize.y - 1));
+            accum += imageLoad(uInput, p1) * weights[i];
+            accum += imageLoad(uInput, p2) * weights[i];
+        }
+    }
+
+    imageStore(uOutput, coords, accum);
+}

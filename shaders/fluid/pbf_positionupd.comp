@@ -1,0 +1,291 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_SDF_COLLIDERS
+#define ENABLE_TRIANGLE_COLLIDERS
+#define ENABLE_TRIANGLE_COUPLING
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    vec3 basePos = particlesOut[i].Location.xyz;
+    if (basePos.y < -1e8) {
+        particlesOut[i].DeltaLocation = vec4(0.0);
+        particlesOut[i].TmpVelocity = vec4(0.0);
+        return;
+    }
+    vec3 deltaLocation = particlesOut[i].DeltaLocation.xyz;
+
+    float maxCorrection = 0.5 * sphRadius;
+    float dl2 = dot(deltaLocation, deltaLocation);
+    if (dl2 > maxCorrection * maxCorrection) {
+        deltaLocation *= maxCorrection * inversesqrt(max(dl2, 1e-12));
+    }
+
+    vec3 correctedPos = particlesOut[i].Location.xyz + deltaLocation;
+
+    float particleRadius = sphRadius * 0.25;
+    vec3 minPos = vec3(boxClampX.x + particleRadius, boxClampY.x + particleRadius, boxClampZ.x + particleRadius);
+    vec3 maxPos = vec3(boxClampX.y - particleRadius, boxClampY.y - particleRadius, boxClampZ.y - particleRadius);
+
+    if (correctedPos.x < minPos.x) deltaLocation.x += (minPos.x - correctedPos.x);
+    if (correctedPos.x > maxPos.x) deltaLocation.x -= (correctedPos.x - maxPos.x);
+    if (correctedPos.y < minPos.y) deltaLocation.y += (minPos.y - correctedPos.y);
+    if (correctedPos.y > maxPos.y) deltaLocation.y -= (correctedPos.y - maxPos.y);
+    if (correctedPos.z < minPos.z) deltaLocation.z += (minPos.z - correctedPos.z);
+    if (correctedPos.z > maxPos.z) deltaLocation.z -= (correctedPos.z - maxPos.z);
+
+    correctedPos = particlesOut[i].Location.xyz + deltaLocation;
+    correctedPos = clamp(correctedPos, minPos, maxPos);
+
+    float cornerPad = 0.25 * particleRadius;
+    vec3 push = vec3(0.0);
+    int contacts = 0;
+    vec3 wallN = vec3(0.0);
+    if (correctedPos.x <= minPos.x + cornerPad) {
+        push.x = (minPos.x + cornerPad) - correctedPos.x;
+        contacts++;
+        wallN += vec3(1.0, 0.0, 0.0);
+    } else if (correctedPos.x >= maxPos.x - cornerPad) {
+        push.x = (maxPos.x - cornerPad) - correctedPos.x;
+        contacts++;
+        wallN += vec3(-1.0, 0.0, 0.0);
+    }
+    if (correctedPos.y <= minPos.y + cornerPad) {
+        push.y = (minPos.y + cornerPad) - correctedPos.y;
+        contacts++;
+        wallN += vec3(0.0, 1.0, 0.0);
+    } else if (correctedPos.y >= maxPos.y - cornerPad) {
+        push.y = (maxPos.y - cornerPad) - correctedPos.y;
+        contacts++;
+        wallN += vec3(0.0, -1.0, 0.0);
+    }
+    if (correctedPos.z <= minPos.z + cornerPad) {
+        push.z = (minPos.z + cornerPad) - correctedPos.z;
+        contacts++;
+        wallN += vec3(0.0, 0.0, 1.0);
+    } else if (correctedPos.z >= maxPos.z - cornerPad) {
+        push.z = (maxPos.z - cornerPad) - correctedPos.z;
+        contacts++;
+        wallN += vec3(0.0, 0.0, -1.0);
+    }
+    if (contacts >= 2) {
+        correctedPos = clamp(correctedPos + push, minPos, maxPos);
+    }
+
+    correctedPos = applyInnerBoundsClamp(correctedPos, particleRadius);
+
+#ifdef ENABLE_SDF_COLLIDERS
+    for (uint ci = 0u; ci < numSdfColliders; ++ci) {
+        SdfCollider c = sdfColliders[ci];
+        vec3 pW = correctedPos;
+        if (pW.x < c.worldMin.x || pW.y < c.worldMin.y || pW.z < c.worldMin.z) continue;
+        if (pW.x > c.worldMax.x || pW.y > c.worldMax.y || pW.z > c.worldMax.z) continue;
+
+        vec3 pL = (c.worldToLocal * vec4(pW, 1.0)).xyz;
+        vec3 localMin = c.gridMin.xyz;
+        vec3 localMax = localMin + vec3(c.resolution.xyz) * c.cellSize.xyz;
+        if (any(lessThan(pL, localMin)) || any(greaterThan(pL, localMax))) continue;
+
+        float sdf = sdfSampleTrilinear(c, pL);
+
+        vec3 gradL = sdfSampleGrad(c, pL);
+        vec3 gradW = transpose(mat3(c.worldToLocal)) * gradL;
+        float gl = length(gradW);
+        vec3 n = (gl > 1e-6) ? (gradW / gl) : sdfSafeNormalize(gradW, uint(i) * 1664525u + ci * 1013904223u);
+
+        float distW = sdf / max(gl, 1e-6);
+        if (distW < particleRadius) {
+            float penetration = particleRadius - distW;
+            correctedPos += penetration * n;
+
+            if (sdfCouplingFlags.x != 0u) {
+                float strength = max(0.0, sdfCouplingParams.x);
+                float angStrength = max(0.0, sdfCouplingParams.y);
+                float maxDv = max(0.0, sdfCouplingParams.z);
+
+                float pushSpeed = penetration / max(dt, 1e-6);
+                float dvFrame = min(maxDv, strength * pushSpeed);
+                float dvMag = dvFrame * sdfCouplingParams.w;
+                vec3 impulse = -dvMag * n;
+
+                vec3 center = (c.localToWorld * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+                vec3 r = pW - center;
+                float r2 = dot(r, r);
+                float minR = 2.0 * particleRadius;
+                float minR2 = minR * minR;
+                vec3 angImpulse = vec3(0.0);
+                if (r2 >= minR2) {
+                    angImpulse = angStrength * cross(r, impulse);
+                }
+
+                float scale = 1000.0;
+                atomicAdd(sdfCoupling[ci].linX, int(impulse.x * scale));
+                atomicAdd(sdfCoupling[ci].linY, int(impulse.y * scale));
+                atomicAdd(sdfCoupling[ci].linZ, int(impulse.z * scale));
+                atomicAdd(sdfCoupling[ci].angX, int(angImpulse.x * scale));
+                atomicAdd(sdfCoupling[ci].angY, int(angImpulse.y * scale));
+                atomicAdd(sdfCoupling[ci].angZ, int(angImpulse.z * scale));
+                atomicAdd(sdfCoupling[ci].count, 1);
+            }
+        }
+    }
+
+#ifdef ENABLE_TRIANGLE_COLLIDERS
+    if (triangleColliderFlags.x != 0u) {
+        uint numColliders = triangleColliderFlags.y;
+        float thickness = max(0.0, triangleColliderParams.x);
+        float targetDist = particleRadius + thickness;
+        float targetDist2 = targetDist * targetDist;
+
+        for (uint ci = 0u; ci < numColliders; ++ci) {
+            TriangleCollider c = triangleColliders[ci];
+            vec3 pW = correctedPos;
+            vec3 motion = correctedPos - basePos;
+            vec3 sweepMin = min(basePos, correctedPos);
+            vec3 sweepMax = max(basePos, correctedPos);
+            if (sweepMax.x < c.worldMin.x - targetDist || sweepMax.y < c.worldMin.y - targetDist || sweepMax.z < c.worldMin.z - targetDist) continue;
+            if (sweepMin.x > c.worldMax.x + targetDist || sweepMin.y > c.worldMax.y + targetDist || sweepMin.z > c.worldMax.z + targetDist) continue;
+
+            uint base = c.misc.x;
+            uint count = c.misc.y;
+            for (uint ti = 0u; ti < count; ++ti) {
+                Triangle t = triangles[base + ti];
+                vec3 a = t.a.xyz;
+                vec3 b = t.b.xyz;
+                vec3 c0 = t.c.xyz;
+                vec3 triN = triangleNormal(a, b, c0);
+                float triNl2 = dot(triN, triN);
+                if (triNl2 > 1e-12) {
+                    triN *= inversesqrt(triNl2);
+                } else {
+                    triN = vec3(0.0, 1.0, 0.0);
+                }
+                if (dot(motion, triN) > 0.0) {
+                    triN = -triN;
+                }
+
+                float signedStart = dot(basePos - a, triN);
+                float signedEnd = dot(pW - a, triN);
+                float motionN = signedEnd - signedStart;
+                if (abs(motionN) > 1e-8 && signedStart > -targetDist && signedEnd < targetDist) {
+                    float hitT = clamp((targetDist - signedStart) / motionN, 0.0, 1.0);
+                    vec3 hitP = mix(basePos, pW, hitT) - triN * targetDist;
+                    vec3 hitCp = closestPointOnTriangle(hitP, a, b, c0);
+                    vec3 hitDiff = hitP - hitCp;
+                    if (dot(hitDiff, hitDiff) <= targetDist2) {
+                        float penetration = targetDist - signedEnd;
+                        if (penetration > 0.0) {
+                            correctedPos += penetration * triN;
+                            pW = correctedPos;
+                        }
+                    }
+                }
+
+                vec3 cp = closestPointOnTriangle(pW, a, b, c0);
+                vec3 diff = pW - cp;
+                float d2 = dot(diff, diff);
+                if (d2 < targetDist2) {
+                    float d = sqrt(max(d2, 1e-12));
+                    vec3 n;
+                    if (d2 > 1e-12) {
+                        n = diff / d;
+                        if (dot(motion, n) > 0.0) {
+                            n = -n;
+                        }
+                    } else {
+                        n = triN;
+                    }
+
+                    float penetration = (targetDist - d);
+                    correctedPos += penetration * n;
+                    pW = correctedPos;
+
+#ifdef ENABLE_TRIANGLE_COUPLING
+                    if (triangleCouplingFlags.x != 0u) {
+                        float strength = max(0.0, triangleCouplingParams.x);
+                        float angStrength = max(0.0, triangleCouplingParams.y);
+                        float maxDv = max(0.0, triangleCouplingParams.z);
+
+                        float pushSpeed = penetration / max(dt, 1e-6);
+                        float dvFrame = min(maxDv, strength * pushSpeed);
+                        float dvMag = dvFrame * triangleCouplingParams.w;
+                        vec3 impulse = -dvMag * n;
+
+                        vec3 center = 0.5 * (c.worldMin.xyz + c.worldMax.xyz);
+                        vec3 r = pW - center;
+                        float r2 = dot(r, r);
+                        float minR = 2.0 * particleRadius;
+                        float minR2 = minR * minR;
+                        vec3 angImpulse = vec3(0.0);
+                        if (r2 >= minR2) {
+                            angImpulse = angStrength * cross(r, impulse);
+                        }
+
+                        float scale = 1000.0;
+                        atomicAdd(triangleCoupling[ci].linX, int(impulse.x * scale));
+                        atomicAdd(triangleCoupling[ci].linY, int(impulse.y * scale));
+                        atomicAdd(triangleCoupling[ci].linZ, int(impulse.z * scale));
+                        atomicAdd(triangleCoupling[ci].angX, int(angImpulse.x * scale));
+                        atomicAdd(triangleCoupling[ci].angY, int(angImpulse.y * scale));
+                        atomicAdd(triangleCoupling[ci].angZ, int(angImpulse.z * scale));
+                        atomicAdd(triangleCoupling[ci].count, 1);
+                    }
+#endif
+                }
+            }
+        }
+    }
+#endif
+
+    correctedPos = clamp(correctedPos, minPos, maxPos);
+    correctedPos = applyInnerBoundsClamp(correctedPos, particleRadius);
+#endif
+
+    if (foamSpawn.w != 0u && contacts > 0) {
+        float wn2 = dot(wallN, wallN);
+        if (wn2 > 1e-6) {
+            vec3 n = wallN * inversesqrt(wn2);
+            vec3 v = particlesOut[i].Velocity.xyz;
+
+            float impactSpeed = max(0.0, -dot(v, n));
+            float impactThreshold = max(0.0, foamParams0.x);
+            float invThresh = 1.0 / max(impactThreshold, 1e-6);
+            float spawnProb = clamp((impactSpeed - impactThreshold) * invThresh, 0.0, 1.0);
+
+            uint seed = uint(i) * 1664525u + foamSpawn.z * 1013904223u + uint(accumulated_t * 1000.0);
+            seed ^= (seed >> 16);
+            seed *= 2246822519u;
+            seed ^= (seed >> 13);
+            float r0 = float(seed & 0x00FFFFFFu) / float(0x01000000u);
+
+            if (spawnProb > 0.0 && r0 < spawnProb) {
+                uint maxFoam = max(1u, foamSpawn.x);
+                uint slot = atomicAdd(foamArgs.firstVertex, 1u) % maxFoam;
+
+                seed = seed * 747796405u + 2891336453u;
+                float r1 = float(seed & 0x00FFFFFFu) / float(0x01000000u);
+                seed = seed * 747796405u + 2891336453u;
+                float r2 = float(seed & 0x00FFFFFFu) / float(0x01000000u);
+                seed = seed * 747796405u + 2891336453u;
+                float r3 = float(seed & 0x00FFFFFFu) / float(0x01000000u);
+                vec3 jitter = (vec3(r1, r2, r3) * 2.0 - 1.0);
+
+                float baseLife = max(0.0, foamParams0.w);
+                float life = baseLife * (0.5 + 0.5 * spawnProb);
+
+                float nBoost = foamParams1.y;
+                vec3 foamVel = 0.2 * v + n * (impactSpeed * nBoost) + 0.2 * impactSpeed * jitter;
+                vec3 foamPos = correctedPos + n * (0.5 * particleRadius);
+
+                foamIn[slot].Location = vec4(foamPos, life);
+                foamIn[slot].Velocity = vec4(foamVel, 0.0);
+            }
+        }
+    }
+
+    particlesOut[i].Location.xyz = correctedPos;
+}

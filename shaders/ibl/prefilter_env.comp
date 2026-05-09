@@ -1,0 +1,131 @@
+#version 450
+
+// UE4-style IBL specular prefilter: GGX-importance-sampled convolution of the
+// environment cubemap at a specific roughness level. Run once per mip (each mip
+// corresponds to roughness = mipLevel / maxMipLevel). The base mip (roughness=0)
+// copies the environment directly.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform samplerCube environmentMap;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray dst;
+
+layout(push_constant) uniform PrefilterPush {
+    float roughness;
+    float envResolution; // Width (== height) of the SOURCE cube face at mip 0 (for LOD bias).
+    float mipSize;       // Width (== height) of the OUTPUT face being written.
+    float _pad;
+} pc;
+
+const float PI = 3.14159265358979323846;
+// 1024 samples leaves visible per-texel sampling variance at mid roughness
+// (~0.5) under high-dynamic-range skies; the variance shows up as a faint
+// mosaic on smooth surfaces because Fresnel boosts the specular term at
+// grazing angles. 4096 halves the standard error of the integral and makes
+// adjacent prefilter texels look uniform.
+const uint SAMPLE_COUNT = 4096u;
+
+vec3 directionFromCubeUV(int face, vec2 uv) {
+    vec2 c = uv * 2.0 - 1.0;
+    vec3 d;
+    if      (face == 0) d = vec3( 1.0, -c.y, -c.x);
+    else if (face == 1) d = vec3(-1.0, -c.y,  c.x);
+    else if (face == 2) d = vec3( c.x,  1.0,  c.y);
+    else if (face == 3) d = vec3( c.x, -1.0, -c.y);
+    else if (face == 4) d = vec3( c.x, -c.y,  1.0);
+    else                d = vec3(-c.x, -c.y, -1.0);
+    return normalize(d);
+}
+
+float radicalInverse_VdC(uint bits) {
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10;
+}
+
+vec2 hammersley(uint i, uint N) {
+    return vec2(float(i) / float(N), radicalInverse_VdC(i));
+}
+
+vec3 importanceSampleGGX(vec2 Xi, vec3 N, float roughness) {
+    float a = roughness * roughness;
+    float phi = 2.0 * PI * Xi.x;
+    float cosTheta = sqrt((1.0 - Xi.y) / (1.0 + (a * a - 1.0) * Xi.y));
+    float sinTheta = sqrt(1.0 - cosTheta * cosTheta);
+    vec3 H = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
+
+    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 tangent = normalize(cross(up, N));
+    vec3 bitangent = cross(N, tangent);
+    return normalize(tangent * H.x + bitangent * H.y + N * H.z);
+}
+
+float distributionGGX(float NoH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = (NoH * NoH) * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+void main() {
+    ivec3 dstSize = imageSize(dst);
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (coord.x >= dstSize.x || coord.y >= dstSize.y || coord.z >= dstSize.z) return;
+
+    vec2 uv = (vec2(coord.xy) + 0.5) / vec2(dstSize.xy);
+    vec3 N = directionFromCubeUV(coord.z, uv);
+
+    // Split-sum approximation: V = R = N.
+    vec3 R = N;
+    vec3 V = N;
+
+    // Base mip shortcut: just copy the environment.
+    if (pc.roughness <= 1e-4) {
+        vec3 color = texture(environmentMap, N).rgb;
+        imageStore(dst, coord, vec4(color, 1.0));
+        return;
+    }
+
+    float totalWeight = 0.0;
+    vec3 prefiltered = vec3(0.0);
+
+    for (uint i = 0u; i < SAMPLE_COUNT; ++i) {
+        vec2 Xi = hammersley(i, SAMPLE_COUNT);
+        vec3 H = importanceSampleGGX(Xi, N, pc.roughness);
+        vec3 L = normalize(2.0 * dot(V, H) * H - V);
+
+        float NoL = max(dot(N, L), 0.0);
+        if (NoL > 0.0) {
+            // Filtered importance sampling (Karis): use a mip LOD biased by the
+            // inverse PDF so low-probability samples fall back to pre-averaged mips,
+            // drastically cutting variance.
+            float NoH = max(dot(N, H), 0.0);
+            float VoH = max(dot(V, H), 0.0);
+            float D = distributionGGX(NoH, pc.roughness);
+            float pdf = (D * NoH / (4.0 * VoH)) + 1e-5;
+
+            float saTexel = 4.0 * PI / (6.0 * pc.envResolution * pc.envResolution);
+            float saSample = 1.0 / (float(SAMPLE_COUNT) * pdf + 1e-5);
+            float mipLevel = 0.5 * log2(saSample / saTexel);
+
+            // Clamp per-sample HDR radiance to keep prefilter integration
+            // tightly bounded. With Fresnel ramp on a curved surface even
+            // small per-texel variance is visible as a mosaic at grazing
+            // angles, so we essentially treat the specular env as LDR. A
+            // 1.0 clamp flattens bright cloud peaks -- the clouds still show
+            // up as subtly brighter regions in the prefilter but no longer
+            // surface as hard specular spots at medium roughness.
+            vec3 sampleRadiance = textureLod(environmentMap, L, max(mipLevel, 0.0)).rgb;
+            sampleRadiance = min(sampleRadiance, vec3(1.0));
+
+            prefiltered += sampleRadiance * NoL;
+            totalWeight += NoL;
+        }
+    }
+
+    prefiltered /= max(totalWeight, 1e-5);
+    imageStore(dst, coord, vec4(prefiltered, 1.0));
+}

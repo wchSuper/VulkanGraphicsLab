@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/mpm_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(GRID_CELL_COUNT)) return;
+
+    Cell cell = grid[i];
+
+    float m = cell.vel_mass.w;
+    if (m > 0.0) {
+        cell.vel_mass.xyz /= m;
+    } else {
+        cell.vel_mass.xyz = vec3(0.0);
+    }
+
+    cell.vel_mass.w *= particle_volume_0;
+
+    cell.force_pad.xyz = vec3(0.0);
+
+    grid[i] = cell;
+}

@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/mpm_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(particleCount)) return;
+
+    Particle p = particlesIn[i];
+    vec3 x_mpm = world_to_mpm(p.Location.xyz);
+    ExtraInfo ex = extraInfoIn[i];
+    Fs F = FsIn[i];
+    mat3 FsMat = mat3(F.fs1.xyz, F.fs2.xyz, F.fs3.xyz);
+
+    vec3 v_old_mpm = world_vel_to_mpm(p.Velocity.xyz);
+
+    ivec3 base = ivec3(floor(x_mpm * INV_DX)) - ivec3(1);
+    base = max(base, ivec3(0));
+    base = min(base, GRID_RESOLUTION - ivec3(4));
+
+    vec3 pic_v = vec3(0.0);
+    vec3 flip_dv = vec3(0.0);
+    mat3 Bp = mat3(0.0);
+    mat3 sum = mat3(0.0);
+
+    for (int gx = 0; gx < 4; ++gx) {
+        for (int gy = 0; gy < 4; ++gy) {
+            for (int gz = 0; gz < 4; ++gz) {
+                ivec3 cell_index_3d = base + ivec3(gx, gy, gz);
+
+                vec3 xi = vec3(cell_index_3d) * DX;
+                float weight = wip(x_mpm, xi, INV_DX);
+                if (weight <= 1e-25) {
+                    continue;
+                }
+
+                int cell_index_1d = index_3d_to_1d(cell_index_3d);
+                vec3 grid_v = grid[cell_index_1d].vel_mass.xyz;
+
+                pic_v += grid_v * weight;
+                flip_dv += grid[cell_index_1d].flip_pad.xyz * weight;
+
+                vec3 posdiff = xi - x_mpm;
+                Bp += outer_product(grid_v, posdiff) * weight;
+
+                vec3 gradw = grad_wip(x_mpm, xi, INV_DX);
+                sum += outer_product(grid_v, gradw);
+            }
+        }
+    }
+
+    vec3 v_new_mpm = (1.0 - flip_ratio) * pic_v + flip_ratio * (v_old_mpm + flip_dv);
+    x_mpm += deltaT * v_new_mpm;
+
+    const int bound = 1;
+    vec3 minPos = vec3(bound) * DX;
+    vec3 maxPos = (vec3(GRID_RESOLUTION) - vec3(bound)) * DX;
+    x_mpm = clamp(x_mpm, minPos, maxPos);
+
+    ex.C1 = vec4(Bp[0], 0.0);
+    ex.C2 = vec4(Bp[1], 0.0);
+    ex.C3 = vec4(Bp[2], 0.0);
+
+    FsMat = FsMat + deltaT * sum * FsMat;
+    if (elastic_model == 1) {
+        float J = determinant(FsMat);
+        J = max(J, 1e-6);
+        float c = pow(J, 1.0 / 3.0);
+        FsMat = mat3(c, 0.0, 0.0,
+                     0.0, c, 0.0,
+                     0.0, 0.0, c);
+    }
+
+    p.Location = vec4(mpm_to_world(x_mpm), 0.0);
+    p.Velocity = vec4(mpm_vel_to_world(v_new_mpm), 0.0);
+
+    particlesOut[i] = p;
+    extraInfoOut[i] = ex;
+    FsOut[i].fs1 = vec4(FsMat[0], 0.0);
+    FsOut[i].fs2 = vec4(FsMat[1], 0.0);
+    FsOut[i].fs3 = vec4(FsMat[2], 0.0);
+}

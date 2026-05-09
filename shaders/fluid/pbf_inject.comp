@@ -1,0 +1,159 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+vec2 hexSpiralPoint(uint idx, float spacing) {
+    if (idx == 0u) return vec2(0.0);
+
+    float fi = float(idx);
+    uint r = uint(ceil((sqrt(max(0.0, 12.0 * fi + 9.0)) - 3.0) / 6.0));
+    r = max(1u, r);
+
+    uint startIdx = 3u * (r - 1u) * r + 1u;
+    uint t = idx - startIdx;
+
+    ivec2 axial = ivec2(int(r), 0);
+    ivec2 dirs[6] = ivec2[6](
+        ivec2(-1, 1),
+        ivec2(-1, 0),
+        ivec2(0, -1),
+        ivec2(1, -1),
+        ivec2(1, 0),
+        ivec2(0, 1)
+    );
+
+    uint ti = t;
+    for (int s = 0; s < 6; ++s) {
+        uint step = min(ti, r);
+        axial += dirs[s] * int(step);
+        ti -= step;
+        if (ti == 0u) break;
+    }
+
+    return vec2(float(axial.x) + 0.5 * float(axial.y), 0.8660254 * float(axial.y)) * spacing;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint spawnCount = emitterSpawn.y;
+    if (i >= spawnCount) return;
+
+    if (emitterParams.w < 0.5) return;
+
+    float emitterSpeed = emitterParams.x;
+    float emitterRadius = emitterParams.y;
+    if (emitterRadius <= 0.0 || emitterSpeed <= 0.0) return;
+
+    float particleRadius = sphRadius * 0.25;
+    float diam = 2.0 * particleRadius;
+
+    float nozzleR = max(emitterRadius - particleRadius, 0.0);
+    uint layers = max(1u, emitterSpawn.w);
+    uint maxPerLayer = (spawnCount + layers - 1u) / layers;
+    maxPerLayer = max(1u, maxPerLayer);
+
+    uint baseIndex = emitterSpawn.x;
+    uint idx = baseIndex + i;
+    if (idx >= maxParticles) return;
+
+    uint seed = emitterSpawn.z ^ (idx * 1664525u) ^ uint(accumulated_t * 1000.0);
+    uint seed2 = seed * 1103515245u + 12345u;
+    float u1 = float(seed2 & 65535u) / 65535.0;
+    float u2 = float((seed2 >> 16) & 65535u) / 65535.0;
+
+    vec3 bmin = vec3(boxClampX.x, boxClampY.x, boxClampZ.x);
+    vec3 bmax = vec3(boxClampX.y, boxClampY.y, boxClampZ.y);
+
+    bool fountainMode = emitterPos.w > 0.5;
+    float coneAngleDeg = emitterDir.w;
+
+    vec3 dir = emitterDir.xyz;
+    float dirLen = length(dir);
+    if (dirLen > 1e-6) dir /= dirLen;
+    else dir = vec3(0.0, -1.0, 0.0);
+
+    vec3 t;
+    if (abs(dir.y) < 0.99) t = normalize(cross(dir, vec3(0.0, 1.0, 0.0)));
+    else t = normalize(cross(dir, vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(dir, t);
+
+    vec3 origin = emitterPos.xyz;
+
+    uint layer = min(i / maxPerLayer, layers - 1u);
+    uint k = i - layer * maxPerLayer;
+    uint dispatchIndex = emitterSpawn.z >> 1u;
+    uint globalLayer = layer + dispatchIndex * layers;
+
+    // PACKING = 1.05 makes the hex-stagger spawn layout have volume-per-particle
+    // ~= diam^3, matching restDensity = 1/diam^3 used by the solver. At 1.02
+    // the spawn was ~9% over rest density, triggering PBF repulsion that
+    // dispersed the jet. Keep this in lock-step with the C++ emitter.
+    const float PACKING = 1.05;
+    float inPlaneSpacing = max(1e-6, diam * PACKING);
+
+    float effectiveNozzleR = max(0.0, nozzleR - 0.5 * inPlaneSpacing);
+
+    uint nozzleRingMax = uint(floor(effectiveNozzleR / inPlaneSpacing));
+    uint ringMax = nozzleRingMax;
+    uint diskCount = 1u + 3u * ringMax * (ringMax + 1u);
+    diskCount = max(1u, diskCount);
+
+    // Always fill from the spiral's center outward: hexSpiralPoint(0) is
+    // the centre, 1..6 is ring 1, 7..18 is ring 2, etc. Using `k` directly
+    // (instead of a strided mapping) means that when the per-layer budget
+    // is smaller than diskCount we get a solid, narrower column instead of
+    // a sparse hollow disk. When the budget meets or exceeds diskCount,
+    // the CPU caps spawnCount at diskCount * layers so indices never wrap.
+    uint diskIdx = min(k, diskCount - 1u);
+    vec2 disk = hexSpiralPoint(diskIdx, inPlaneSpacing);
+
+    if ((globalLayer & 1u) == 1u) {
+        disk += vec2(0.5 * inPlaneSpacing, 0.28867513459 * inPlaneSpacing);
+    }
+
+    float dl = length(disk);
+    if (dl > effectiveNozzleR && dl > 1e-12) {
+        disk *= (effectiveNozzleR / dl);
+    }
+
+    float layerOffset = (float(layer) + 0.5) * (PACKING * diam);
+    float axialJitter = 0.0;
+    float axialOffset = max(0.0, layerOffset + axialJitter);
+
+    vec3 pos;
+    if (fountainMode) {
+        pos = origin + t * disk.x + b * disk.y;
+    } else {
+        pos = origin + dir * axialOffset + t * disk.x + b * disk.y;
+    }
+
+    vec3 minPos = vec3(bmin.x + particleRadius, bmin.y + particleRadius, bmin.z + particleRadius);
+    vec3 maxPos = vec3(bmax.x - particleRadius, bmax.y - particleRadius, bmax.z - particleRadius);
+    pos = clamp(pos, minPos, maxPos);
+    pos = applyInnerBoundsClamp(pos, particleRadius);
+
+    Particle p;
+    p.Location = vec4(pos, 0.0);
+
+    vec3 velDir = dir;
+    if (fountainMode) {
+        float coneRad = radians(clamp(coneAngleDeg, 0.0, 89.0));
+        float coneCos = cos(coneRad);
+        float cosTheta = mix(coneCos, 1.0, clamp(u1, 0.0, 1.0));
+        float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+        float phi = 2.0 * PI * clamp(u2, 0.0, 1.0);
+
+        vec3 local = vec3(cos(phi) * sinTheta, cosTheta, sin(phi) * sinTheta);
+        velDir = normalize(t * local.x + dir * local.y + b * local.z);
+    }
+
+    vec3 v = velDir * emitterSpeed;
+    p.Velocity = vec4(v, restDensity);
+    p.DeltaLocation = vec4(0.0);
+    p.TmpVelocity = vec4(0.0);
+
+    particlesIn[idx] = p;
+    particlesOut[idx] = p;
+}

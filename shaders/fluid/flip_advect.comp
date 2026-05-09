@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= ubo.numParticles) return;
+
+    float pr = max(1e-6, ubo.particleRadius);
+
+    vec3 minPos = vec3(box.boxClampX.x + pr, box.boxClampY.x + pr, box.boxClampZ.x + pr);
+    vec3 maxPos = vec3(box.boxClampX.y - pr, box.boxClampY.y - pr, box.boxClampZ.y - pr);
+
+    vec3 v = particlesIn[i].Velocity.xyz;
+    vec3 p0Raw = particlesIn[i].Location.xyz;
+    vec3 p0 = clamp(p0Raw, minPos, maxPos);
+    p0 = applyInnerBoundsClamp(p0, pr);
+    vec3 pHalf = p0 + v * (0.5 * ubo.dt);
+    pHalf = clamp(pHalf, minPos, maxPos);
+    pHalf = applyInnerBoundsClamp(pHalf, pr);
+
+    vec3 vHalf = sampleGridVelocity(pHalf);
+    vec3 p = p0 + vHalf * ubo.dt;
+
+    vec3 pc = clamp(p, minPos, maxPos);
+    vec3 pcInner = applyInnerBoundsClamp(pc, pr);
+    if (dot(pcInner - pc, pcInner - pc) > 1e-12) {
+        uint innerType = box.innerBoundsParams.x;
+        float innerR = box.innerBoundsCenterRadius.w;
+        if (innerType != 0u && innerR > 0.0) {
+            vec3 c = box.innerBoundsCenterRadius.xyz;
+            float maxR = max(0.0, innerR - pr);
+            if (maxR > 0.0) {
+                if (innerType == 1u) {
+                    vec3 d = pcInner - c;
+                    float l2 = dot(d, d);
+                    if (l2 > 1e-12) {
+                        vec3 n = d * inversesqrt(l2);
+                        float vn = dot(v, n);
+                        if (vn > 0.0) v -= n * vn;
+                    }
+                } else if (innerType == 2u) {
+                    uint axis = box.innerBoundsParams.y;
+                    vec3 nAxis = (axis == 0u) ? vec3(1.0, 0.0, 0.0) : ((axis == 1u) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+                    vec3 d = pcInner - c;
+                    vec3 radial = d - nAxis * dot(d, nAxis);
+                    float l2 = dot(radial, radial);
+                    if (l2 > 1e-12) {
+                        vec3 n = radial * inversesqrt(l2);
+                        float vn = dot(v, n);
+                        if (vn > 0.0) v -= n * vn;
+                    }
+                }
+            }
+        }
+        pc = pcInner;
+    }
+
+    float eps = 1e-4;
+    if (pc.x <= minPos.x + eps && v.x < 0.0) v.x = 0.0;
+    if (pc.x >= maxPos.x - eps && v.x > 0.0) v.x = 0.0;
+    if (pc.y <= minPos.y + eps && v.y < 0.0) v.y = 0.0;
+    if (pc.y >= maxPos.y - eps && v.y > 0.0) v.y = 0.0;
+    if (pc.z <= minPos.z + eps && v.z < 0.0) v.z = 0.0;
+    if (pc.z >= maxPos.z - eps && v.z > 0.0) v.z = 0.0;
+
+    particlesOut[i].Location = vec4(pc, 0.0);
+    particlesOut[i].Velocity = vec4(v, 0.0);
+    particlesOut[i].DeltaLocation = vec4(0.0);
+    particlesOut[i].TmpVelocity = vec4(0.0);
+}

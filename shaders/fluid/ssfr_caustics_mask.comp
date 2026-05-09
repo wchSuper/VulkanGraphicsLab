@@ -1,0 +1,23 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D inputThickness;
+layout(binding = 1, r32f) uniform writeonly image2D outputCausticsMask;
+
+layout(push_constant) uniform PushConstants {
+    ivec2 baseCoord;
+} pc;
+
+void main() {
+    ivec2 outCoord = ivec2(gl_GlobalInvocationID.xy) + pc.baseCoord;
+    ivec2 size = imageSize(outputCausticsMask);
+    if (outCoord.x >= size.x || outCoord.y >= size.y) return;
+
+    vec2 uv = (vec2(outCoord) + vec2(0.5)) / vec2(size);
+
+    float t = texture(inputThickness, uv).r;
+    float mask = clamp(1.0 - exp(-t * 0.80), 0.0, 1.0);
+
+    imageStore(outputCausticsMask, outCoord, vec4(mask, 0.0, 0.0, 0.0));
+}

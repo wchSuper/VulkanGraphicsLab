@@ -1,0 +1,45 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer DensityBuffer {
+    uint density[];
+} inDensity;
+
+layout(binding = 1, std430) buffer MaxBuffer {
+    coherent uint maxVal;
+} outMax;
+
+layout(push_constant) uniform PushConstants {
+    uvec4 params; // x=res
+} pc;
+
+shared uint smax[256];
+
+void main() {
+    uint res = pc.params.x;
+    if (res < 1u) return;
+    uint cellCount = res * res * res;
+
+    uint idx = gl_GlobalInvocationID.x;
+
+    uint v = 0u;
+    if (idx < cellCount) {
+        v = inDensity.density[idx];
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    smax[lid] = v;
+    barrier();
+
+    for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+        if (lid < offset) {
+            smax[lid] = max(smax[lid], smax[lid + offset]);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        atomicMax(outMax.maxVal, smax[0]);
+    }
+}

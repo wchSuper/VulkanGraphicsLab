@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uvec3 res = grid.resolution.xyz;
+    uint N = res.x * res.y * res.z;
+    if (idx >= N) return;
+
+    if (gridVel[idx].w <= 0.0) {
+        divergence[idx] = 0.0;
+        return;
+    }
+
+    vec3 vC = gridVel[idx].xyz;
+
+    uint x = idx % res.x;
+    uint y = (idx / res.x) % res.y;
+    uint z = idx / (res.x * res.y);
+
+    bool hasR = (x + 1u < res.x);
+    bool hasU = (y + 1u < res.y);
+    bool hasF = (z + 1u < res.z);
+
+    ivec3 c = ivec3(int(x), int(y), int(z));
+
+    ivec3 cL = ivec3(max(c.x - 1, 0), c.y, c.z);
+    ivec3 cR = ivec3(min(c.x + 1, int(res.x) - 1), c.y, c.z);
+    ivec3 cD = ivec3(c.x, max(c.y - 1, 0), c.z);
+    ivec3 cU = ivec3(c.x, min(c.y + 1, int(res.y) - 1), c.z);
+    ivec3 cB = ivec3(c.x, c.y, max(c.z - 1, 0));
+    ivec3 cF = ivec3(c.x, c.y, min(c.z + 1, int(res.z) - 1));
+
+    uint iL = gridIndex(uvec3(cL), res);
+    uint iR = gridIndex(uvec3(cR), res);
+    uint iD = gridIndex(uvec3(cD), res);
+    uint iU = gridIndex(uvec3(cU), res);
+    uint iB = gridIndex(uvec3(cB), res);
+    uint iF = gridIndex(uvec3(cF), res);
+
+    vec3 vL = (x > 0u) ? ((gridVel[iL].w != 0.0) ? gridVel[iL].xyz : vC) : vec3(0.0);
+    vec3 vD = (y > 0u) ? ((gridVel[iD].w != 0.0) ? gridVel[iD].xyz : vC) : vec3(0.0);
+    vec3 vB = (z > 0u) ? ((gridVel[iB].w != 0.0) ? gridVel[iB].xyz : vC) : vec3(0.0);
+
+    vec3 h = max(vec3(1e-6), grid.cellSize.xyz);
+    float d_ij = ((vC.x - vL.x) / h.x) + ((vC.y - vD.y) / h.y) + ((vC.z - vB.z) / h.z);
+    divergence[idx] = d_ij;
+}

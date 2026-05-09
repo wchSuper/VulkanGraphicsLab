@@ -1,0 +1,75 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    if (particlesOut[i].TmpVelocity.w > 0.5) {
+        particlesOut[i].DeltaLocation = vec4(0.0);
+        return;
+    }
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    if (pos.y < -1e8) {
+        particlesOut[i].DeltaLocation = vec4(0.0);
+        return;
+    }
+    float lambdaI = particlesOut[i].Location.w;
+
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    float qDist = scorrQ * h;
+    float qDistSq = qDist * qDist;
+    float wQ = coffPoly6 * pow(1.0 - qDistSq / hSq, 3.0);
+
+    vec3 delta = vec3(0.0);
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    for (int dz = -1; dz <= 1 && accepted < limit; ++dz) {
+        for (int dy = -1; dy <= 1 && accepted < limit; ++dy) {
+            for (int dx = -1; dx <= 1 && accepted < limit; ++dx) {
+                vec3 nCellF = cellIdxF + vec3(float(dx), float(dy), float(dz));
+                if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+                uint cell = FlatCell(nCellF);
+                if (cell >= gridCount) continue;
+
+                uint start = safeCellStart(cell);
+                uint end = safeCellEnd(cell);
+
+                for (uint k = start; k < end; ++k) {
+                    if (accepted >= limit) break;
+                    uint j = sortedParticleIndices[k];
+                    if (j >= numParticles) continue;
+                    if (j == i) continue;
+
+                    vec3 r = pos - particlesOut[j].Location.xyz;
+                    float rSq = dot(r, r);
+                    if (rSq >= hSq) continue;
+
+                    ++accepted;
+
+                    float w = W_Poly6(r, h);
+                    float wDiff = abs(w / max(wQ, 1e-8));
+                    float sCorr = -scorrK * pow(wDiff, scorrN);
+
+                    float lambdaJ = particlesOut[j].Location.w;
+                    vec3 grad = Grad_W_Spiky(r, h);
+
+                    delta += (lambdaI + lambdaJ + sCorr) * grad;
+                }
+            }
+        }
+    }
+
+    delta /= restDensity;
+    particlesOut[i].DeltaLocation.xyz = delta;
+}

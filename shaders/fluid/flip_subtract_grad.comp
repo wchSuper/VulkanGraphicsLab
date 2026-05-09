@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+float readPressureFinal(uint idx) {
+    return (pc.pingpong == 0u) ? pressure0[idx] : pressure1[idx];
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uvec3 res = grid.resolution.xyz;
+    uint N = res.x * res.y * res.z;
+    if (idx >= N) return;
+
+    if (gridVel[idx].w == 0.0) {
+        gridVel[idx].xyz = vec3(0.0);
+        return;
+    }
+
+    uint x = idx % res.x;
+    uint y = (idx / res.x) % res.y;
+    uint z = idx / (res.x * res.y);
+
+    ivec3 c = ivec3(int(x), int(y), int(z));
+
+    bool hasR = (x + 1u < res.x);
+    bool hasU = (y + 1u < res.y);
+    bool hasF = (z + 1u < res.z);
+
+    ivec3 cL = ivec3(max(c.x - 1, 0), c.y, c.z);
+    ivec3 cR = ivec3(min(c.x + 1, int(res.x) - 1), c.y, c.z);
+    ivec3 cD = ivec3(c.x, max(c.y - 1, 0), c.z);
+    ivec3 cU = ivec3(c.x, min(c.y + 1, int(res.y) - 1), c.z);
+    ivec3 cB = ivec3(c.x, c.y, max(c.z - 1, 0));
+    ivec3 cF = ivec3(c.x, c.y, min(c.z + 1, int(res.z) - 1));
+
+    uint iL = gridIndex(uvec3(cL), res);
+    uint iR = gridIndex(uvec3(cR), res);
+    uint iD = gridIndex(uvec3(cD), res);
+    uint iU = gridIndex(uvec3(cU), res);
+    uint iB = gridIndex(uvec3(cB), res);
+    uint iF = gridIndex(uvec3(cF), res);
+
+    float pL = readPressureFinal(iL);
+    float pR = readPressureFinal(iR);
+    float pD = readPressureFinal(iD);
+    float pU = readPressureFinal(iU);
+    float pB = readPressureFinal(iB);
+    float pF = readPressureFinal(iF);
+
+    float pC = readPressureFinal(idx);
+
+    // WaterSim behavior at free surface: air treated as Dirichlet p=0.
+    // (Pressure in air cells is 0; fluid-air interface uses p_air = 0.)
+    if (gridVel[iL].w <= 0.0) pL = 0.0;
+    if (gridVel[iR].w <= 0.0) pR = 0.0;
+    if (gridVel[iD].w <= 0.0) pD = 0.0;
+    if (gridVel[iU].w <= 0.0) pU = 0.0;
+    if (gridVel[iB].w <= 0.0) pB = 0.0;
+    if (gridVel[iF].w <= 0.0) pF = 0.0;
+
+    if (!hasR) pR = pC;
+    if (!hasU) pU = pC;
+    if (!hasF) pF = pC;
+
+    vec3 h = max(vec3(1e-6), grid.cellSize.xyz);
+    vec3 gradP = vec3((pR - pC) / h.x, (pU - pC) / h.y, (pF - pC) / h.z);
+
+    vec3 v = gridVel[idx].xyz - gradP * ubo.dt;
+    gridVel[idx].xyz = v;
+}

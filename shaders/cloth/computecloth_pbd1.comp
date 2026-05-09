@@ -1,0 +1,92 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+
+struct ClothPoint {
+    vec4 pos;
+    vec4 vel;
+    vec4 deltaPos;
+};
+
+struct Vertex {
+    vec3 position;
+    vec3 normal;
+    vec2 texCoord;
+    vec4 tangent;
+    vec4 color;
+};
+
+layout(std140, binding = 0) uniform UniformSimBuffer {
+    float deltaT;
+    float particleMass;
+    float damping;
+    float pad0;
+
+    float restDistH;
+    float restDistV;
+    float restDistShear;
+    float pad1;
+
+    vec4 gravity;
+    ivec2 particleCount;
+    ivec2 pad2;
+    vec4 boundsMin;
+    vec4 boundsMax;
+
+    vec4 sphereCenterRadius;
+    vec4 sphereParams;
+    vec4 miscParams;
+} params;
+
+layout(std430, binding = 1) buffer ParticleIn {
+    ClothPoint particleIn[];
+};
+
+layout(std430, binding = 2) buffer ParticleOut {
+    ClothPoint particleOut[];
+};
+
+layout(scalar, binding = 3) buffer VertexOut {
+    Vertex vertices[];
+};
+
+layout(std430, binding = 4) buffer PinBuffer {
+    uint pins[];
+};
+
+layout(local_size_x = 10, local_size_y = 10) in;
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= uint(params.particleCount.x) || id.y >= uint(params.particleCount.y)) {
+        return;
+    }
+
+    uint index = id.y * uint(params.particleCount.x) + id.x;
+    uint count = uint(params.particleCount.x) * uint(params.particleCount.y);
+    if (index >= count) {
+        return;
+    }
+
+    vec3 pos = particleIn[index].pos.xyz;
+    vec3 vel = particleIn[index].vel.xyz;
+
+    float dt = params.deltaT;
+    vec3 g = params.gravity.xyz;
+
+    // Integrate
+    vel = vel + g * dt;
+    pos = pos + vel * dt;
+
+    // Pin top row
+    if (params.miscParams.x > 0.5 && pins[index] != 0u) {
+        pos = particleIn[index].pos.xyz;
+        vel = vec3(0.0);
+    }
+
+    particleOut[index].pos = vec4(pos, 1.0);
+    particleOut[index].vel = vec4(vel, 0.0);
+    particleOut[index].deltaPos = vec4(0.0);
+
+    // Keep vertex attributes stable until stage3 writes final positions
+    vertices[index].texCoord = vertices[index].texCoord;
+}

@@ -1,0 +1,136 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+struct Tri {
+    vec4 a;
+    vec4 b;
+    vec4 c;
+};
+
+layout(binding = 0) uniform Params {
+    vec4 gridMin;
+    vec4 cellSize;
+    uvec4 resolution;
+    uvec4 misc;
+} u;
+
+layout(std430, binding = 1) buffer Triangles {
+    Tri tris[];
+};
+
+layout(std430, binding = 2) buffer Counts {
+    float values[];
+};
+
+vec3 closestPointOnTriangle(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 ab = b - a;
+    vec3 ac = c - a;
+    vec3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) return a;
+
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) return b;
+
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float v = d1 / (d1 - d3);
+        return a + v * ab;
+    }
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) return c;
+
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float w = d2 / (d2 - d6);
+        return a + w * ac;
+    }
+
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + w * (c - b);
+    }
+
+    float denom = 1.0 / (va + vb + vc);
+    float v = vb * denom;
+    float w = vc * denom;
+    return a + ab * v + ac * w;
+}
+
+float distancePointTriangle(vec3 p, vec3 a, vec3 b, vec3 c) {
+    vec3 q = closestPointOnTriangle(p, a, b, c);
+    return length(p - q);
+}
+
+bool rayTriangleIntersection(vec3 rayOrigin, vec3 rayDir, vec3 v0, vec3 v1, vec3 v2) {
+    const float EPSILON = 1e-6;
+    vec3 edge1 = v1 - v0;
+    vec3 edge2 = v2 - v0;
+    vec3 h = cross(rayDir, edge2);
+    float a = dot(edge1, h);
+    if (a > -EPSILON && a < EPSILON) return false;
+    float f = 1.0 / a;
+    vec3 s = rayOrigin - v0;
+    float uu = f * dot(s, h);
+    if (uu < 0.0 || uu > 1.0) return false;
+    vec3 q = cross(s, edge1);
+    float vv = f * dot(rayDir, q);
+    if (vv < 0.0 || uu + vv > 1.0) return false;
+    float t = f * dot(edge2, q);
+    return t > EPSILON;
+}
+
+void main() {
+    uint resX = u.resolution.x;
+    uint resY = u.resolution.y;
+    uint resZ = u.resolution.z;
+    uint voxelCount = resX * resY * resZ;
+
+    uint localIndex = gl_GlobalInvocationID.x;
+    uint baseVoxel = u.misc.y;
+    uint chunkCount = u.misc.z;
+    if (localIndex >= chunkCount) return;
+
+    uint voxelIndex = baseVoxel + localIndex;
+    if (voxelIndex >= voxelCount) return;
+
+    uint iz = voxelIndex / (resY * resX);
+    uint remainder = voxelIndex % (resY * resX);
+    uint iy = remainder / resX;
+    uint ix = remainder % resX;
+
+    vec3 gridMin = u.gridMin.xyz;
+    vec3 cellSize = u.cellSize.xyz;
+
+    vec3 voxelCenter = gridMin + vec3(float(ix) + 0.5, float(iy) + 0.5, float(iz) + 0.5) * cellSize;
+
+    vec3 rayDir = vec3(1.0, 0.0, 0.0);
+    int intersectionCount = 0;
+    float bestDistance = 3.402823466e+38;
+
+    uint triCount = u.misc.x;
+    bool signedDistance = (u.misc.w != 0u);
+    for (uint i = 0; i < triCount; i++) {
+        vec3 v0 = tris[i].a.xyz;
+        vec3 v1 = tris[i].b.xyz;
+        vec3 v2 = tris[i].c.xyz;
+        bestDistance = min(bestDistance, distancePointTriangle(voxelCenter, v0, v1, v2));
+        if (signedDistance && rayTriangleIntersection(voxelCenter, rayDir, v0, v1, v2)) {
+            intersectionCount++;
+        }
+    }
+
+    float distanceValue = (bestDistance < 3.402823466e+37) ? bestDistance : 0.0;
+    if (signedDistance && ((intersectionCount & 1) != 0)) {
+        distanceValue = -distanceValue;
+    }
+    values[voxelIndex] = distanceValue;
+}

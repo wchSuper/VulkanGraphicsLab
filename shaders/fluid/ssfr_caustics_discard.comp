@@ -1,0 +1,40 @@
+#version 450
+
+// PBF-style caustics cleanup pass.  Reference:
+//   PositionBasedFluids/src/renderer/shader/sceneWithCaustics/discardTooFewPhotons.comp
+//
+// PBF accumulates photon splats with additive blend into an rgba32f
+// texture where alpha == sum(uPhotonEnergy) for that pixel.  The
+// "count" of photons hitting a pixel is therefore alpha / uPhotonEnergy.
+// Pixels with fewer than uMinPhotons photons are cleared to zero so
+// the subsequent Gaussian blur does not smear isolated-photon noise
+// into a faint background caustic wash.
+//
+// PBF calls this twice: once immediately after photon splatting (to
+// kill noise before blur) and once after blur (to clean up the tails
+// of the Gaussian that spread below the threshold).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D uCaustics;
+
+layout(push_constant) uniform PC {
+    ivec2 textureSize;
+    float photonEnergy;
+    int   minPhotons;
+} pc;
+
+void main() {
+    ivec2 coords = ivec2(gl_GlobalInvocationID.xy);
+    if (coords.x >= pc.textureSize.x || coords.y >= pc.textureSize.y) {
+        return;
+    }
+
+    vec4 caustics = imageLoad(uCaustics, coords);
+    float energy = max(pc.photonEnergy, 1e-6);
+    int count = int(max(caustics.a, 0.0) / energy);
+
+    if (count < pc.minPhotons) {
+        imageStore(uCaustics, coords, vec4(0.0));
+    }
+}

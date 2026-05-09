@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 12) buffer FlipDiagnostics {
+    int minY;
+    int maxY;
+    uint maxVel;
+    uint maxDiv;
+    uint maxP;
+    uint particleCount;
+    uint pad0;
+    uint pad1;
+} diag;
+
+void main() {
+    diag.minY = 2147483647;
+    diag.maxY = -2147483647;
+    diag.maxVel = 0u;
+    diag.maxDiv = 0u;
+    diag.maxP = 0u;
+    diag.particleCount = ubo.numParticles;
+    diag.pad0 = 0u;
+    diag.pad1 = 0u;
+}

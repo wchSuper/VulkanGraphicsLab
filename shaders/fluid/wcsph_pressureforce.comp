@@ -1,0 +1,104 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_WCSPH
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    wcsphExternalForce[i] = vec4(0.0);
+
+    vec3 pos = particlesOut[i].Location.xyz;
+
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    float rho_i = max(particlesOut[i].Velocity.w, 1e-9);
+
+    float stiffness = max(0.0, wcsphParams.x);
+    float pressure_i = max(0.0, stiffness * (rho_i - restDensity));
+
+    float nearRho_i = max(wcsphPressure[i], 0.0);
+    float nearStiffness = max(0.0, wcsphParams.y);
+    float viscosity = max(0.0, wcsphParams.z);
+
+    float nearPressure_i = nearStiffness * nearRho_i;
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    vec3 f_p = vec3(0.0);
+    vec3 f_v = vec3(0.0);
+
+    float rho0 = max(restDensity, 1e-9);
+    float m = rho0 / max(coffPoly6, 1e-12);
+
+    int rangeCells = int(ceil(h / GRID_CELL_SIZE));
+    rangeCells = clamp(rangeCells, 1, 4);
+
+    for (int dz = -rangeCells; dz <= rangeCells && accepted < limit; ++dz) {
+        for (int dy = -rangeCells; dy <= rangeCells && accepted < limit; ++dy) {
+            for (int dx = -rangeCells; dx <= rangeCells && accepted < limit; ++dx) {
+                vec3 nCellF = cellIdxF + vec3(float(dx), float(dy), float(dz));
+                if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+                uint cell = FlatCell(nCellF);
+                if (cell >= gridCount) continue;
+
+                uint start = safeCellStart(cell);
+                uint end = safeCellEnd(cell);
+
+                for (uint k = start; k < end; ++k) {
+                    if (accepted >= limit) break;
+                    uint j = sortedParticleIndices[k];
+                    if (j >= numFluidParticles) continue;
+                    if (j == i) continue;
+
+                    vec3 r = particlesOut[j].Location.xyz - pos;
+                    float rSq = dot(r, r);
+                    if (rSq >= hSq || rSq < 1e-12) continue;
+
+                    ++accepted;
+
+                    float rLen = sqrt(rSq);
+                    vec3 dir = r / rLen;
+
+                    float rho_j = max(particlesOut[j].Velocity.w, 1e-9);
+                    float pressure_j = max(0.0, stiffness * (rho_j - restDensity));
+
+                    float nearRho_j = max(wcsphPressure[j], 0.0);
+                    if (nearRho_j == 0.0) continue;
+                    float nearPressure_j = nearStiffness * nearRho_j;
+
+                    float sharedPressure = 0.5 * (pressure_i + pressure_j);
+                    float sharedNearPressure = 0.5 * (nearPressure_i + nearPressure_j);
+
+                    float grad = spikyGradMag(rLen, h);
+                    float gradNear = nearSpikyGradMag(rLen, h);
+
+                    float invRho_j = 1.0 / max(rho_j, 1e-6);
+                    float invNearRho_j = 1.0 / max(nearRho_j, 1e-6);
+
+                    f_p += -m * sharedPressure * dir * grad * invRho_j;
+                    f_p += -m * sharedNearPressure * dir * gradNear * invNearRho_j;
+
+                    vec3 vj = particlesOut[j].Velocity.xyz;
+                    vec3 vi = particlesOut[i].Velocity.xyz;
+                    vec3 relV = vj - vi;
+                    float lap = viscosityLaplacian(rLen, h);
+                    f_v += m * relV * lap * invRho_j;
+                }
+            }
+        }
+    }
+
+    f_v *= viscosity;
+
+    vec3 f_g = rho_i * gravity;
+    wcsphExternalForce[i] = vec4(f_p + f_v + f_g, 0.0);
+}

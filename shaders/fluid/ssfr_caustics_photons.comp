@@ -1,0 +1,756 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D surfaceDepth;
+layout(binding = 1) uniform sampler2D surfaceThickness;
+layout(binding = 2) uniform sampler2D sceneDepth;
+layout(binding = 3) uniform sampler2D causticsMask;
+
+layout(set = 0, binding = 4) uniform SSFRUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 invProj;
+    mat4 invView;
+    float pointScale;
+    float particleRadius;
+    float thicknessScale;
+    uint filterRadius;
+    float depthSigma;
+    vec2 invScreenSize;
+    vec2 pad0;
+    vec4 foamParams0;
+    vec4 foamParams1;
+    vec4 pbfParams0;
+    vec4 pbfColorAtten;
+    uvec4 ssfrRaymarchU0;
+    vec4 ssfrRaymarchF0;
+    vec4 pbfCaustics0;
+    vec4 pbfCausticsIor;
+} ubo;
+
+struct Light {
+    vec4 position;
+    vec4 color;
+    vec4 direction;
+    float intensity;
+    float range;
+    float innerConeAngle;
+    float outerConeAngle;
+    int type;
+    vec3 padding;
+};
+
+layout(set = 0, binding = 5) uniform LightsUBO {
+    Light lights[8];
+    int numLights;
+    vec3 padding;
+} lightsUbo;
+
+struct PhotonVertex {
+    vec4 posWorldSize;
+    vec4 color;
+};
+
+layout(std430, binding = 6) buffer PhotonBuffer {
+    PhotonVertex photons[];
+};
+
+layout(push_constant) uniform PushConstants {
+    ivec2 baseCoord;
+} pc;
+
+ivec2 texelCoordClamped(sampler2D tex, vec2 uv) {
+    ivec2 sz = textureSize(tex, 0);
+    ivec2 c = ivec2(uv * vec2(sz));
+    c = clamp(c, ivec2(0), sz - ivec2(1));
+    return c;
+}
+
+float fetchR(sampler2D tex, vec2 uv) {
+    return texelFetch(tex, texelCoordClamped(tex, uv), 0).r;
+}
+
+float saturate(float x) {
+    return clamp(x, 0.0, 1.0);
+}
+
+vec3 normalizeOrForward(vec3 v) {
+    float lv = length(v);
+    return (lv > 1e-6) ? (v / lv) : vec3(0.0, 0.0, 1.0);
+}
+
+vec3 reconstructViewPos(vec2 uv, float depth01) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth01, 1.0);
+    vec4 viewPos = ubo.invProj * clip;
+    return viewPos.xyz / max(viewPos.w, 1e-6);
+}
+
+float spatialKernel1D(int offset) {
+    int a = abs(offset);
+    if (a == 0) return 1.0;
+    if (a == 1) return 0.60653066;
+    return 0.13533528;
+}
+
+void sampleEmitterSurfaceSmoothed(vec2 uv, float centerDepthRaw, float centerThicknessRaw, out float depthSmoothed, out float thicknessSmoothed) {
+    ivec2 texSize = textureSize(surfaceDepth, 0);
+    vec2 texel = 1.0 / max(vec2(texSize), vec2(1.0));
+    float sigmaDepth = max(ubo.depthSigma, 1e-4);
+
+    float depthAccum = 0.0;
+    float thicknessAccum = 0.0;
+    float weightAccum = 0.0;
+
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            vec2 suv = clamp(uv + vec2(float(ox), float(oy)) * texel, vec2(0.0), vec2(1.0));
+            float d = fetchR(surfaceDepth, suv);
+            float th = fetchR(surfaceThickness, suv);
+            if (d >= 0.99999 || th <= 1e-6) {
+                continue;
+            }
+
+            float spatialW = spatialKernel1D(ox) * spatialKernel1D(oy);
+            float dd = abs(d - centerDepthRaw);
+            float depthW = exp(-(dd * dd) / max(2.0 * sigmaDepth * sigmaDepth, 1e-8));
+            float thicknessW = mix(0.35, 1.0, saturate(th / max(centerThicknessRaw, 1e-4)));
+            float w = spatialW * depthW * thicknessW;
+
+            depthAccum += d * w;
+            thicknessAccum += th * w;
+            weightAccum += w;
+        }
+    }
+
+    if (weightAccum > 1e-6) {
+        float depthFiltered = depthAccum / weightAccum;
+        float thicknessFiltered = thicknessAccum / weightAccum;
+        depthSmoothed = mix(centerDepthRaw, depthFiltered, 0.35);
+        thicknessSmoothed = mix(centerThicknessRaw, thicknessFiltered, 0.50);
+    } else {
+        depthSmoothed = centerDepthRaw;
+        thicknessSmoothed = centerThicknessRaw;
+    }
+}
+
+vec3 reconstructNormalEmitterSmoothed(vec2 uv, float centerDepthRaw, float centerThicknessRaw) {
+    ivec2 texSize = textureSize(surfaceDepth, 0);
+    vec2 texel = 1.0 / max(vec2(texSize), vec2(1.0));
+
+    float dC;
+    float tC;
+    sampleEmitterSurfaceSmoothed(uv, centerDepthRaw, centerThicknessRaw, dC, tC);
+
+    float dL;
+    float tL;
+    sampleEmitterSurfaceSmoothed(clamp(uv - vec2(texel.x, 0.0), vec2(0.0), vec2(1.0)), centerDepthRaw, centerThicknessRaw, dL, tL);
+    float dR;
+    float tR;
+    sampleEmitterSurfaceSmoothed(clamp(uv + vec2(texel.x, 0.0), vec2(0.0), vec2(1.0)), centerDepthRaw, centerThicknessRaw, dR, tR);
+    float dD;
+    float tD;
+    sampleEmitterSurfaceSmoothed(clamp(uv - vec2(0.0, texel.y), vec2(0.0), vec2(1.0)), centerDepthRaw, centerThicknessRaw, dD, tD);
+    float dU;
+    float tU;
+    sampleEmitterSurfaceSmoothed(clamp(uv + vec2(0.0, texel.y), vec2(0.0), vec2(1.0)), centerDepthRaw, centerThicknessRaw, dU, tU);
+
+    vec3 pL = reconstructViewPos(clamp(uv - vec2(texel.x, 0.0), vec2(0.0), vec2(1.0)), dL);
+    vec3 pR = reconstructViewPos(clamp(uv + vec2(texel.x, 0.0), vec2(0.0), vec2(1.0)), dR);
+    vec3 pD = reconstructViewPos(clamp(uv - vec2(0.0, texel.y), vec2(0.0), vec2(1.0)), dD);
+    vec3 pU = reconstructViewPos(clamp(uv + vec2(0.0, texel.y), vec2(0.0), vec2(1.0)), dU);
+
+    vec3 n = cross(pR - pL, pU - pD);
+    float ln = length(n);
+    if (ln < 1e-6) return vec3(0.0, 0.0, 1.0);
+
+    vec3 centerPos = reconstructViewPos(uv, dC);
+    n /= ln;
+    if (dot(n, -centerPos) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+vec3 reconstructNormalStableRaw(vec2 uv, float centerDepth) {
+    vec2 dx = vec2(ubo.invScreenSize.x, 0.0);
+    vec2 dy = vec2(0.0, ubo.invScreenSize.y);
+
+    float dL = fetchR(surfaceDepth, uv - dx);
+    float dR = fetchR(surfaceDepth, uv + dx);
+    float dD = fetchR(surfaceDepth, uv - dy);
+    float dU = fetchR(surfaceDepth, uv + dy);
+
+    if (dL >= 0.99999) dL = centerDepth;
+    if (dR >= 0.99999) dR = centerDepth;
+    if (dD >= 0.99999) dD = centerDepth;
+    if (dU >= 0.99999) dU = centerDepth;
+
+    vec3 pL = reconstructViewPos(uv - dx, dL);
+    vec3 pR = reconstructViewPos(uv + dx, dR);
+    vec3 pD = reconstructViewPos(uv - dy, dD);
+    vec3 pU = reconstructViewPos(uv + dy, dU);
+
+    vec3 n = cross(pR - pL, pU - pD);
+    float ln = length(n);
+    if (ln < 1e-6) return vec3(0.0, 0.0, 1.0);
+    return n / ln;
+}
+
+vec3 reconstructNormalStableDepth(sampler2D depthTex, vec2 uv, float centerDepth) {
+    ivec2 texSize = textureSize(depthTex, 0);
+    vec2 texelSize = 1.0 / max(vec2(texSize), vec2(1.0));
+    vec2 dx = vec2(texelSize.x, 0.0);
+    vec2 dy = vec2(0.0, texelSize.y);
+
+    float dL = fetchR(depthTex, uv - dx);
+    float dR = fetchR(depthTex, uv + dx);
+    float dD = fetchR(depthTex, uv - dy);
+    float dU = fetchR(depthTex, uv + dy);
+
+    if (dL >= 0.99999) dL = centerDepth;
+    if (dR >= 0.99999) dR = centerDepth;
+    if (dD >= 0.99999) dD = centerDepth;
+    if (dU >= 0.99999) dU = centerDepth;
+
+    vec3 centerPos = reconstructViewPos(uv, centerDepth);
+    vec3 pL = reconstructViewPos(clamp(uv - dx, vec2(0.0), vec2(1.0)), dL);
+    vec3 pR = reconstructViewPos(clamp(uv + dx, vec2(0.0), vec2(1.0)), dR);
+    vec3 pD = reconstructViewPos(clamp(uv - dy, vec2(0.0), vec2(1.0)), dD);
+    vec3 pU = reconstructViewPos(clamp(uv + dy, vec2(0.0), vec2(1.0)), dU);
+
+    vec3 n = cross(pR - pL, pU - pD);
+    float ln = length(n);
+    n = (ln > 1e-6) ? (n / ln) : vec3(0.0, 0.0, 1.0);
+    if (dot(n, -centerPos) < 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+bool projectToUvDepth(vec3 viewPos, out vec2 uv, out float depth01) {
+    vec4 clip = ubo.proj * vec4(viewPos, 1.0);
+    if (abs(clip.w) < 1e-6) return false;
+    vec3 ndc = clip.xyz / clip.w;
+    uv = ndc.xy * 0.5 + 0.5;
+    depth01 = ndc.z;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return false;
+    if (depth01 < 0.0 || depth01 > 1.0) return false;
+    return true;
+}
+
+bool ssfrRaymarchHit(vec3 P, vec3 dir, out vec2 uvHit) {
+    const int maxSteps = 256;
+    const float stepScaler = 0.05;
+    vec3 rayDir = normalize(dir);
+    vec3 pos = P;
+    vec3 delta = rayDir * stepScaler;
+
+    for (int i = 0; i < maxSteps; ++i) {
+        vec2 uv;
+        float rayDepth;
+        if (!projectToUvDepth(pos, uv, rayDepth)) {
+            return false;
+        }
+
+        float sceneD = fetchR(sceneDepth, uv);
+        if (sceneD < 0.99999) {
+            vec3 scenePosView = reconstructViewPos(uv, sceneD);
+            if (pos.z < scenePosView.z) {
+                uvHit = uv;
+                return true;
+            }
+        }
+
+        pos += delta;
+    }
+
+    return false;
+}
+
+int selectCausticsLightIndex() {
+    int lightCount = clamp(lightsUbo.numLights, 0, 8);
+    int bestIdx = -1;
+    float bestIntensity = -1.0;
+    for (int i = 0; i < lightCount; ++i) {
+        Light light = lightsUbo.lights[i];
+        if (light.intensity <= 1e-6) {
+            continue;
+        }
+        if (light.type == 0) {
+            return i;
+        }
+        if (light.intensity > bestIntensity) {
+            bestIntensity = light.intensity;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+void storePhoton(uint index, vec3 receiverPosWorld, float size, vec3 rgb, float alpha) {
+    photons[index].posWorldSize = vec4(receiverPosWorld, size);
+    photons[index].color = vec4(rgb, alpha);
+}
+
+void storeInvalidAt(uint index) {
+    storePhoton(index, vec3(0.0, 0.0, 1.0), 0.0, vec3(0.0), 0.0);
+}
+
+float computeEmitterFocus(vec2 uv, float centerDepth, float centerThickness, vec3 centerNormalView) {
+    vec2 dx = vec2(ubo.invScreenSize.x, 0.0);
+    vec2 dy = vec2(0.0, ubo.invScreenSize.y);
+
+    float dL;
+    float tL;
+    sampleEmitterSurfaceSmoothed(clamp(uv - vec2(dx.x, 0.0), vec2(0.0), vec2(1.0)), centerDepth, centerThickness, dL, tL);
+    float dR;
+    float tR;
+    sampleEmitterSurfaceSmoothed(clamp(uv + vec2(dx.x, 0.0), vec2(0.0), vec2(1.0)), centerDepth, centerThickness, dR, tR);
+    float dD;
+    float tD;
+    sampleEmitterSurfaceSmoothed(clamp(uv - vec2(0.0, dy.y), vec2(0.0), vec2(1.0)), centerDepth, centerThickness, dD, tD);
+    float dU;
+    float tU;
+    sampleEmitterSurfaceSmoothed(clamp(uv + vec2(0.0, dy.y), vec2(0.0), vec2(1.0)), centerDepth, centerThickness, dU, tU);
+
+    vec3 nL = reconstructNormalEmitterSmoothed(clamp(uv - vec2(dx.x, 0.0), vec2(0.0), vec2(1.0)), dL, tL);
+    vec3 nR = reconstructNormalEmitterSmoothed(clamp(uv + vec2(dx.x, 0.0), vec2(0.0), vec2(1.0)), dR, tR);
+    vec3 nD = reconstructNormalEmitterSmoothed(clamp(uv - vec2(0.0, dy.y), vec2(0.0), vec2(1.0)), dD, tD);
+    vec3 nU = reconstructNormalEmitterSmoothed(clamp(uv + vec2(0.0, dy.y), vec2(0.0), vec2(1.0)), dU, tU);
+
+    float normalVariation = 0.25 * (
+        length(nL - centerNormalView) +
+        length(nR - centerNormalView) +
+        length(nD - centerNormalView) +
+        length(nU - centerNormalView));
+
+    float thicknessVariation = length(vec2(tR - tL, tU - tD));
+    float centerPresence = smoothstep(0.01, 0.12, centerThickness);
+
+    float focus = 1.0 + normalVariation * 2.35 + thicknessVariation * 0.95;
+    focus *= mix(0.90, 1.20, centerPresence);
+    return clamp(focus, 1.0, 3.0);
+}
+
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+// --- Procedural surface-wave perturbation -----------------------------------
+// In a settled PBF pool the simulated water surface is near-flat (equilibrium
+// state), so the refraction Jacobian is degenerate everywhere except at the
+// meniscus. That collapses the caustic pattern to a regular dot grid rather
+// than the classic focus-curve network.  These helpers add small-amplitude
+// capillary-wave curvature procedurally, using only the world-space receiver
+// coordinate, so we get a deterministic continuous wavy surface for the photon
+// tracer without touching the simulation or the SSFR shading surface. The
+// amplitude is deliberately below the threshold where refracted rays diverge
+// so much that they produce speckle instead of connected curves.
+float valueNoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float h00 = hash22(i + vec2(0.0, 0.0)).x;
+    float h10 = hash22(i + vec2(1.0, 0.0)).x;
+    float h01 = hash22(i + vec2(0.0, 1.0)).x;
+    float h11 = hash22(i + vec2(1.0, 1.0)).x;
+    return mix(mix(h00, h10, u.x), mix(h01, h11, u.x), u.y) * 2.0 - 1.0;
+}
+
+float proceduralWaveHeight(vec2 pos) {
+    // Two-octave smooth wavelet. The third sparkle octave used previously
+    // pushed the refraction Jacobian into rapid sign flipping and produced
+    // a noisy speckle field instead of the smooth focus curves a real water
+    // caustic shows. Keeping the frequency below ~8 cycles/m ensures the
+    // refracted photons from neighbouring emitters are still spatially
+    // coherent enough to pile up along connected focus curves.
+    float h = valueNoise2(pos * 3.0);
+    h += valueNoise2(pos * 7.2) * 0.35;
+    return h;
+}
+
+vec3 disturbNormalWithWave(vec3 Nworld, vec3 posWorld) {
+    // WAVE_STRENGTH is the peak normal-tilt magnitude (roughly radians for
+    // small values). Previously tried 0.14 (~8 deg) and the result was a
+    // visible wave-noise texture on the receiver rather than focused caustic
+    // lines: at that tilt each emitter's refracted ray offsets ~3-5 cm, which
+    // exceeds the PBF particle spacing, so neighbouring photons no longer
+    // land in the same small region to accumulate a focus line. Dropped to
+    // 0.04 (~2.3 deg) so the per-emitter lateral offset at D=1m is ~4 cm,
+    // comparable to a few particle widths, which lets adjacent rays converge
+    // into thin curves instead of painting the noise field.
+    const float WAVE_STRENGTH = 0.06;
+    if (WAVE_STRENGTH <= 1e-6) return Nworld;
+
+    // Parameterize the wave on the world xz-plane, assuming y is up (matches
+    // the rest of this renderer's conventions). If the water is oriented in a
+    // non-horizontal plane the pattern will still be continuous, just aligned
+    // to world axes rather than surface tangents.
+    vec2 c = posWorld.xz;
+    float eps = 0.015;
+    float hx1 = proceduralWaveHeight(c + vec2(eps, 0.0));
+    float hx0 = proceduralWaveHeight(c - vec2(eps, 0.0));
+    float hy1 = proceduralWaveHeight(c + vec2(0.0, eps));
+    float hy0 = proceduralWaveHeight(c - vec2(0.0, eps));
+    vec2 slope = vec2(hx1 - hx0, hy1 - hy0) / (2.0 * eps) * WAVE_STRENGTH;
+
+    // Tilt the existing surface normal in its own tangent plane so the wave
+    // perturbation is local to the actual surface orientation (handles tilted
+    // pools / irregular cases gracefully). Using world-up as the tangent-frame
+    // seed is fine because the fluid surface is never perfectly vertical.
+    vec3 up = abs(Nworld.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, Nworld));
+    vec3 B = cross(Nworld, T);
+    return normalize(Nworld + T * slope.x + B * slope.y);
+}
+
+float computeReceiverHotspot(vec2 emitterUv, vec3 receiverPosView, float emitterFocus, float receiverW, float emitterMask) {
+    // Removed the random hash-field sparkle term: with the procedural wave
+    // producing real spatially-coherent focus, this noise field was adding
+    // an extra per-photon random multiplier on top of an already-speckly
+    // landing pattern, compounding the visible noise and preventing the
+    // neighbouring-photon energy piling needed for a caustic network.  Keep
+    // only a smooth focus-driven boost that amplifies stable emitters hitting
+    // confident receivers, which brightens real focus regions without
+    // injecting per-pixel noise.
+    float focusNorm = saturate((emitterFocus - 1.0) / 1.6);
+    float receiverStable = smoothstep(0.35, 0.95, receiverW);
+    float emitterStable = smoothstep(0.10, 0.85, emitterMask);
+    return 1.0 + focusNorm * receiverStable * emitterStable * 1.2;
+}
+
+bool computeReceiverWeight(vec2 uvHit, vec3 fluidPosView, vec3 rayDirView, out float receiverW, out float travelDist) {
+    float receiverDepth = fetchR(sceneDepth, uvHit);
+    if (receiverDepth >= 0.99999) {
+        receiverW = 0.0;
+        travelDist = 0.0;
+        return false;
+    }
+
+    vec3 receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+    vec3 toReceiver = receiverPosView - fluidPosView;
+    travelDist = dot(toReceiver, rayDirView);
+    if (travelDist <= 1e-4) {
+        receiverW = 0.0;
+        return false;
+    }
+
+    vec3 closestPoint = fluidPosView + rayDirView * travelDist;
+    float lateralError = length(receiverPosView - closestPoint);
+    float sigma = max(ubo.particleRadius * 4.25, 0.0075);
+    float lateralW = exp(-(lateralError * lateralError) / max(2.0 * sigma * sigma, 1e-6));
+
+    vec3 receiverNormalView = reconstructNormalStableDepth(sceneDepth, uvHit, receiverDepth);
+    float facingW = smoothstep(0.12, 0.72, saturate(dot(receiverNormalView, -rayDirView)));
+    float distanceW = 1.0 / (1.0 + max(travelDist, 0.0) * 0.42);
+
+    receiverW = lateralW * facingW * distanceW;
+    receiverW = pow(clamp(receiverW, 0.0, 1.0), 1.35);
+    return receiverW > 0.10;
+}
+
+bool traceReceiver(vec3 fluidPosView, vec3 rayDirView, out vec2 uvHit, out float receiverW, out float travelDist) {
+    if (!ssfrRaymarchHit(fluidPosView, rayDirView, uvHit)) {
+        receiverW = 0.0;
+        travelDist = 0.0;
+        return false;
+    }
+
+    float receiverDepth = fetchR(sceneDepth, uvHit);
+    if (receiverDepth >= 0.99999) {
+        receiverW = 0.0;
+        travelDist = 0.0;
+        return false;
+    }
+
+    vec3 receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+    vec3 toReceiver = receiverPosView - fluidPosView;
+    travelDist = max(dot(toReceiver, normalize(rayDirView)), 0.0);
+    receiverW = 1.0;
+    return travelDist > 1e-4;
+}
+
+bool tracePhotonHitAt(vec2 emitterUv,
+                      float eta,
+                      int lightIndex,
+                      out vec2 uvHit,
+                      out vec3 receiverPosView,
+                      out float receiverW,
+                      out float travelDist,
+                      out float emitterMask,
+                      out float emitterFocus,
+                      out float refractBend) {
+    float depth01Raw = texelFetch(surfaceDepth, texelCoordClamped(surfaceDepth, emitterUv), 0).r;
+    float tRaw = texelFetch(surfaceThickness, texelCoordClamped(surfaceThickness, emitterUv), 0).r;
+    float emitterSceneDepth = fetchR(sceneDepth, emitterUv);
+    if (depth01Raw >= 0.99999 ||
+        tRaw <= 1e-6 ||
+        ubo.pbfCaustics0.x <= 1e-6 ||
+        (emitterSceneDepth < 0.99999 && depth01Raw >= emitterSceneDepth - 1e-4)) {
+        return false;
+    }
+
+    emitterMask = texelFetch(causticsMask, texelCoordClamped(causticsMask, emitterUv), 0).r;
+    float depth01;
+    float t;
+    sampleEmitterSurfaceSmoothed(emitterUv, depth01Raw, tRaw, depth01, t);
+    emitterMask = max(emitterMask, clamp(1.0 - exp(-t * 0.80), 0.0, 1.0));
+    if (emitterMask <= 1e-4) {
+        return false;
+    }
+
+    vec3 posView = reconstructViewPos(emitterUv, depth01Raw);
+    vec3 posWorld = (ubo.invView * vec4(posView, 1.0)).xyz;
+
+    vec3 Nview = reconstructNormalStableRaw(emitterUv, depth01Raw);
+    vec3 Nworld = normalize(mat3(ubo.invView) * Nview);
+
+    vec3 Iw;
+    if (lightIndex >= 0) {
+        Light light = lightsUbo.lights[lightIndex];
+        if (light.type == 0) {
+            Iw = normalize(light.direction.xyz);
+        } else {
+            Iw = normalize(posWorld - light.position.xyz);
+        }
+    } else {
+        Iw = normalize(vec3(0.25, -1.0, 0.20));
+    }
+
+    vec3 Nw = Nworld;
+    if (dot(Nw, Iw) > 0.0) {
+        Nw = -Nw;
+    }
+
+    emitterFocus = computeEmitterFocus(emitterUv, depth01, t, Nview);
+
+    vec3 Rw = refract(Iw, Nw, eta);
+    if (dot(Rw, Rw) <= 1e-8) {
+        return false;
+    }
+
+    vec3 Rv = normalize((ubo.view * vec4(Rw, 0.0)).xyz);
+    vec3 rayDirView = Rv;
+    bool traced = traceReceiver(posView, rayDirView, uvHit, receiverW, travelDist);
+    if (!traced) {
+        return false;
+    }
+
+    float receiverDepth = fetchR(sceneDepth, uvHit);
+    receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+    refractBend = clamp(length(Rw - Iw), 0.0, 2.0);
+    return true;
+}
+
+float computeReceiverCompressionWeight(vec2 emitterUv, float eta, int lightIndex, vec2 centerHitUv, float centerReceiverW) {
+    vec2 emitterDx = vec2(ubo.invScreenSize.x, 0.0);
+    vec2 emitterDy = vec2(0.0, ubo.invScreenSize.y);
+
+    vec2 uvHitX;
+    vec2 uvHitY;
+    vec3 receiverPosDummy;
+    float receiverWX;
+    float receiverWY;
+    float travelDummy;
+    float emitterMaskDummy;
+    float emitterFocusDummy;
+    float refractDummy;
+
+    bool hitX = tracePhotonHitAt(clamp(emitterUv + emitterDx, vec2(0.0), vec2(1.0)), eta, lightIndex, uvHitX, receiverPosDummy, receiverWX, travelDummy, emitterMaskDummy, emitterFocusDummy, refractDummy);
+    bool hitY = tracePhotonHitAt(clamp(emitterUv + emitterDy, vec2(0.0), vec2(1.0)), eta, lightIndex, uvHitY, receiverPosDummy, receiverWY, travelDummy, emitterMaskDummy, emitterFocusDummy, refractDummy);
+    if (!hitX || !hitY) {
+        return 1.0;
+    }
+
+    vec2 dHx = uvHitX - centerHitUv;
+    vec2 dHy = uvHitY - centerHitUv;
+    float emitterArea = max(ubo.invScreenSize.x * ubo.invScreenSize.y, 1e-8);
+    float receiverArea = abs(dHx.x * dHy.y - dHx.y * dHy.x);
+    float compression = clamp(emitterArea / max(receiverArea, emitterArea * 0.18), 0.35, 6.0);
+    float continuity = 1.0 - smoothstep(0.03, 0.18, max(length(dHx), length(dHy)));
+    float stable = smoothstep(0.20, 0.80, min(centerReceiverW, min(receiverWX, receiverWY)));
+    return clamp(mix(1.0, compression, continuity * stable), 0.50, 4.0);
+}
+
+void storeVisibleHitPhoton(uint index, vec3 receiverPosWorld, float pointSize, vec3 rgb, float alpha) {
+    storePhoton(index, receiverPosWorld, pointSize, rgb, alpha);
+}
+
+void storeInvalid(uint base) {
+    storeInvalidAt(base + 0u);
+    storeInvalidAt(base + 1u);
+    storeInvalidAt(base + 2u);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy) + pc.baseCoord;
+    ivec2 sz = textureSize(surfaceDepth, 0);
+    if (coord.x >= sz.x || coord.y >= sz.y) return;
+
+    uint idx = uint(coord.y * sz.x + coord.x);
+    uint base = idx * 3u;
+    vec2 uv = (vec2(coord) + vec2(0.5)) / vec2(sz);
+
+    float depth01Raw = texelFetch(surfaceDepth, coord, 0).r;
+    float tRaw = texelFetch(surfaceThickness, coord, 0).r;
+    float emitterSceneDepth = fetchR(sceneDepth, uv);
+    if (depth01Raw >= 0.99999 ||
+        tRaw <= 1e-6 ||
+        ubo.pbfCaustics0.x <= 1e-6 ||
+        (emitterSceneDepth < 0.99999 && depth01Raw >= emitterSceneDepth - 1e-4)) {
+        storeInvalid(base);
+        return;
+    }
+
+    float emitterMask = texelFetch(causticsMask, texelCoordClamped(causticsMask, uv), 0).r;
+    float depth01;
+    float t;
+    sampleEmitterSurfaceSmoothed(uv, depth01Raw, tRaw, depth01, t);
+    emitterMask = max(emitterMask, clamp(1.0 - exp(-t * 0.80), 0.0, 1.0));
+    if (emitterMask <= 1e-4) {
+        storeInvalid(base);
+        return;
+    }
+
+    vec3 posView = reconstructViewPos(uv, depth01Raw);
+    vec3 posWorld = (ubo.invView * vec4(posView, 1.0)).xyz;
+
+    // PBF-style normal: single filtered-depth reconstruction, no hybrid
+    // raw-mix and no procedural wave perturbation.  Hybrid mix injected
+    // particle-scale noise that dominated the final splat pattern and
+    // the procedural wave produced random scatter (not real focusing),
+    // so both layers were actively destroying caustic structure.
+    vec3 Nview = reconstructNormalStableRaw(uv, depth01Raw);
+    vec3 Nworld = normalize(mat3(ubo.invView) * Nview);
+
+    int lightIndex = selectCausticsLightIndex();
+    vec3 Iw;
+    float lightI = 1.0;
+    if (lightIndex >= 0) {
+        Light light = lightsUbo.lights[lightIndex];
+        if (light.type == 0) {
+            Iw = normalize(light.direction.xyz);
+        } else {
+            Iw = normalize(posWorld - light.position.xyz);
+        }
+        lightI = clamp(light.intensity, 0.0, 25.0);
+    } else {
+        Iw = normalize(vec3(0.25, -1.0, 0.20));
+        lightI = 6.0;
+    }
+
+    vec3 Nw = Nworld;
+    if (dot(Nw, Iw) > 0.0) {
+        Nw = -Nw;
+    }
+
+    vec3 iorRgb = max(ubo.pbfCausticsIor.xyz, vec3(1.0));
+    vec3 etaRgb = vec3(1.0) / iorRgb;
+
+    // PBF-exact flat photon parameters. PBF's sceneWithCaustics.cpp uses
+    // uPhotonEnergy=0.002f and uPhotonSize=0.05f as scene-global constants,
+    // ZERO per-photon modulation.  Our previous multiplier stack
+    // (lightI * emitterMask) was inflating photonEnergy ~16x vs PBF,
+    // saturating every receiver pixel which is why splats were visible
+    // as individual discs in the test output.
+    //
+    // Network caustics emerge from three things working together:
+    //  (1) ACCUMULATION of many overlapping flat splats
+    //  (2) a "discardTooFewPhotons" threshold that erases sparse regions
+    //  (3) a Gaussian blur pass that smooths kept regions into continuous
+    //      curves.  We currently handle (1), approximate (2) with a gate
+    //      in composite, and lack (3) so the fragment shader below adds
+    //      a soft per-splat profile as a partial substitute.
+    //
+    // emitterMask is already used for CULLING via the early-out above
+    // (`if (emitterMask <= 1e-4) storeInvalid`), so using it again as a
+    // continuous multiplier on energy was double-penalising partial
+    // emitter coverage.  PBF does not modulate by surface coverage.
+    const float photonEnergy = 0.002;
+    // PBF-exact flat photon world-radius: 5 cm.  Do NOT scale by
+    // ubo.pbfCaustics0.y here -- that slot is reused by the composite
+    // shader's fluid-refracted caustics path as a pixel-space Gaussian
+    // radius (default ~36 px), which if multiplied into this world
+    // radius gives ~1.8 m splats (~128-px discs after projection,
+    // clamped by the vertex shader) and ~46 Gpx of overdraw per frame.
+    const float pointSize = 0.05;
+
+    vec2 uvHit;
+    vec3 Rw;
+    vec3 Rv;
+    vec3 rayDirView;
+    float travelDist;
+    float receiverW;
+    float receiverDepth;
+    vec3 receiverPosView;
+    bool traced;
+
+    // Red channel
+    Rw = refract(Iw, Nw, etaRgb.r);
+    if (dot(Rw, Rw) > 1e-8) {
+        if (length(Rw - Iw) < 0.025) {
+            storeInvalidAt(base + 0u);
+        } else {
+            Rv = normalize((ubo.view * vec4(Rw, 0.0)).xyz);
+            rayDirView = Rv;
+            traced = traceReceiver(posView, rayDirView, uvHit, receiverW, travelDist);
+            if (traced) {
+                receiverDepth = fetchR(sceneDepth, uvHit);
+                receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+                vec3 receiverPosWorld = (ubo.invView * vec4(receiverPosView, 1.0)).xyz;
+                storeVisibleHitPhoton(base + 0u, receiverPosWorld, pointSize, vec3(photonEnergy, 0.0, 0.0), photonEnergy);
+            } else {
+                storeInvalidAt(base + 0u);
+            }
+        }
+    } else {
+        storeInvalidAt(base + 0u);
+    }
+
+    // Green channel
+    Rw = refract(Iw, Nw, etaRgb.g);
+    if (dot(Rw, Rw) > 1e-8) {
+        if (length(Rw - Iw) < 0.025) {
+            storeInvalidAt(base + 1u);
+        } else {
+            Rv = normalize((ubo.view * vec4(Rw, 0.0)).xyz);
+            rayDirView = Rv;
+            traced = traceReceiver(posView, rayDirView, uvHit, receiverW, travelDist);
+            if (traced) {
+                receiverDepth = fetchR(sceneDepth, uvHit);
+                receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+                vec3 receiverPosWorld = (ubo.invView * vec4(receiverPosView, 1.0)).xyz;
+                storeVisibleHitPhoton(base + 1u, receiverPosWorld, pointSize, vec3(0.0, photonEnergy, 0.0), photonEnergy);
+            } else {
+                storeInvalidAt(base + 1u);
+            }
+        }
+    } else {
+        storeInvalidAt(base + 1u);
+    }
+
+    // Blue channel
+    Rw = refract(Iw, Nw, etaRgb.b);
+    if (dot(Rw, Rw) > 1e-8) {
+        if (length(Rw - Iw) < 0.025) {
+            storeInvalidAt(base + 2u);
+        } else {
+            Rv = normalize((ubo.view * vec4(Rw, 0.0)).xyz);
+            rayDirView = Rv;
+            traced = traceReceiver(posView, rayDirView, uvHit, receiverW, travelDist);
+            if (traced) {
+                receiverDepth = fetchR(sceneDepth, uvHit);
+                receiverPosView = reconstructViewPos(uvHit, receiverDepth);
+                vec3 receiverPosWorld = (ubo.invView * vec4(receiverPosView, 1.0)).xyz;
+                storeVisibleHitPhoton(base + 2u, receiverPosWorld, pointSize, vec3(0.0, 0.0, photonEnergy), photonEnergy);
+            } else {
+                storeInvalidAt(base + 2u);
+            }
+        }
+    } else {
+        storeInvalidAt(base + 2u);
+    }
+}

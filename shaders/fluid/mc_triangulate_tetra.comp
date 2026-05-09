@@ -1,0 +1,277 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+struct Vertex {
+    vec4 pos;
+    vec4 normal;
+};
+
+layout(binding = 0, std430) readonly buffer DensityBuffer {
+    uint density[];
+} inDensity;
+
+layout(binding = 1, std430) buffer VertexBuffer {
+    Vertex verts[];
+} outVerts;
+
+layout(binding = 2, std430) buffer DrawArgsBuffer {
+    uint args[];
+} drawArgs;
+
+layout(push_constant) uniform PushConstants {
+    vec4 boundsMin;
+    vec4 boundsMax;
+    uvec4 params; // x=res, y=maxVertices, z=weightScale, w=unused
+    vec4 iso;     // x=isoValue
+} pc;
+
+vec3 g_bmin;
+vec3 g_invExtent;
+vec3 g_cellSize;
+float g_resMinus1;
+uint g_res;
+
+uvec3 clampCoord(ivec3 p, uint res);
+
+uint flatten(uvec3 p, uint res) {
+    return p.x + p.y * res + p.z * res * res;
+}
+
+float sampleDensity(uvec3 p, uint res) {
+    uint idx = flatten(p, res);
+    float density = float(inDensity.density[idx]) / max(1.0, float(pc.params.z));
+    return clamp(density, 0.0, 1.0);
+}
+
+float sampleDensityLinear(vec3 g) {
+    vec3 gc = clamp(g, vec3(0.0), vec3(g_resMinus1));
+    ivec3 base = ivec3(floor(gc));
+    vec3 fracPart = gc - vec3(base);
+
+    uvec3 p000 = clampCoord(base, g_res);
+    uvec3 p100 = clampCoord(base + ivec3(1, 0, 0), g_res);
+    uvec3 p010 = clampCoord(base + ivec3(0, 1, 0), g_res);
+    uvec3 p110 = clampCoord(base + ivec3(1, 1, 0), g_res);
+    uvec3 p001 = clampCoord(base + ivec3(0, 0, 1), g_res);
+    uvec3 p101 = clampCoord(base + ivec3(1, 0, 1), g_res);
+    uvec3 p011 = clampCoord(base + ivec3(0, 1, 1), g_res);
+    uvec3 p111 = clampCoord(base + ivec3(1, 1, 1), g_res);
+
+    float c000 = sampleDensity(p000, g_res);
+    float c100 = sampleDensity(p100, g_res);
+    float c010 = sampleDensity(p010, g_res);
+    float c110 = sampleDensity(p110, g_res);
+    float c001 = sampleDensity(p001, g_res);
+    float c101 = sampleDensity(p101, g_res);
+    float c011 = sampleDensity(p011, g_res);
+    float c111 = sampleDensity(p111, g_res);
+
+    float c00 = mix(c000, c100, fracPart.x);
+    float c10 = mix(c010, c110, fracPart.x);
+    float c01 = mix(c001, c101, fracPart.x);
+    float c11 = mix(c011, c111, fracPart.x);
+    float c0 = mix(c00, c10, fracPart.y);
+    float c1 = mix(c01, c11, fracPart.y);
+    return mix(c0, c1, fracPart.z);
+}
+
+uvec3 clampCoord(ivec3 p, uint res) {
+    ivec3 q = clamp(p, ivec3(0), ivec3(int(res) - 1));
+    return uvec3(q);
+}
+
+vec3 worldToGrid(vec3 w) {
+    vec3 g = (w - g_bmin) * g_invExtent * g_resMinus1;
+    return clamp(g, vec3(0.0), vec3(g_resMinus1));
+}
+
+vec3 normalFromDensityGradient(vec3 w) {
+    vec3 g = worldToGrid(w);
+    float dx = sampleDensityLinear(g + vec3(1.0, 0.0, 0.0)) -
+               sampleDensityLinear(g - vec3(1.0, 0.0, 0.0));
+    float dy = sampleDensityLinear(g + vec3(0.0, 1.0, 0.0)) -
+               sampleDensityLinear(g - vec3(0.0, 1.0, 0.0));
+    float dz = sampleDensityLinear(g + vec3(0.0, 0.0, 1.0)) -
+               sampleDensityLinear(g - vec3(0.0, 0.0, 1.0));
+
+    vec3 invCell = 0.5 / max(g_cellSize, vec3(1e-6));
+    vec3 gradW = vec3(dx, dy, dz) * invCell;
+    float l2 = dot(gradW, gradW);
+    if (l2 < 1e-10) {
+        return vec3(0.0);
+    }
+    return -normalize(gradW);
+}
+
+vec3 gridToWorld(vec3 g, vec3 bmin, vec3 bmax, float invResMinus1) {
+    return mix(bmin, bmax, g * invResMinus1);
+}
+
+vec3 interp(vec3 p0, vec3 p1, float v0, float v1, float iso) {
+    float denom = (v1 - v0);
+    float t = 0.5;
+    if (abs(denom) > 1e-8) {
+        t = (iso - v0) / denom;
+    }
+    t = clamp(t, 0.0, 1.0);
+    return mix(p0, p1, t);
+}
+
+void emitTri(vec3 a, vec3 b, vec3 c) {
+    vec3 na = normalFromDensityGradient(a);
+    vec3 nb = normalFromDensityGradient(b);
+    vec3 nc = normalFromDensityGradient(c);
+    vec3 fn = normalize(cross(b - a, c - a));
+    if (dot(fn, fn) > 0.0) {
+        if (dot(na, na) < 1e-6) na = fn;
+        if (dot(nb, nb) < 1e-6) nb = fn;
+        if (dot(nc, nc) < 1e-6) nc = fn;
+    }
+    uint maxV = pc.params.y;
+    uint base = atomicAdd(drawArgs.args[0], 3u);
+    if (base >= maxV) {
+        return;
+    }
+
+    if (base + 0u < maxV) {
+        outVerts.verts[base + 0u].pos = vec4(a, 1.0);
+        outVerts.verts[base + 0u].normal = vec4(na, 0.0);
+    }
+    if (base + 1u < maxV) {
+        outVerts.verts[base + 1u].pos = vec4(b, 1.0);
+        outVerts.verts[base + 1u].normal = vec4(nb, 0.0);
+    }
+    if (base + 2u < maxV) {
+        outVerts.verts[base + 2u].pos = vec4(c, 1.0);
+        outVerts.verts[base + 2u].normal = vec4(nc, 0.0);
+    }
+}
+
+void emitTetra(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float v0, float v1, float v2, float v3, float iso) {
+    bool in0 = (v0 >= iso);
+    bool in1 = (v1 >= iso);
+    bool in2 = (v2 >= iso);
+    bool in3 = (v3 >= iso);
+
+    uint mask = (in0 ? 1u : 0u) | (in1 ? 2u : 0u) | (in2 ? 4u : 0u) | (in3 ? 8u : 0u);
+
+    if (mask == 0u || mask == 15u) return;
+
+    vec3 pIn[4] = {p0, p1, p2, p3};
+    float vIn[4] = {v0, v1, v2, v3};
+
+    int insideIdx[4];
+    int outsideIdx[4];
+    int insideCount = 0;
+    int outsideCount = 0;
+
+    for (int i = 0; i < 4; i++) {
+        bool inside = ((mask & (1u << uint(i))) != 0u);
+        if (inside) insideIdx[insideCount++] = i;
+        else outsideIdx[outsideCount++] = i;
+    }
+
+    if (insideCount == 1) {
+        int a = insideIdx[0];
+        int b = outsideIdx[0];
+        int c = outsideIdx[1];
+        int d = outsideIdx[2];
+
+        vec3 pA = interp(pIn[a], pIn[b], vIn[a], vIn[b], iso);
+        vec3 pB = interp(pIn[a], pIn[c], vIn[a], vIn[c], iso);
+        vec3 pC = interp(pIn[a], pIn[d], vIn[a], vIn[d], iso);
+        emitTri(pA, pB, pC);
+        return;
+    }
+
+    if (insideCount == 3) {
+        int a = outsideIdx[0];
+        int b = insideIdx[0];
+        int c = insideIdx[1];
+        int d = insideIdx[2];
+
+        vec3 pA = interp(pIn[a], pIn[b], vIn[a], vIn[b], iso);
+        vec3 pB = interp(pIn[a], pIn[c], vIn[a], vIn[c], iso);
+        vec3 pC = interp(pIn[a], pIn[d], vIn[a], vIn[d], iso);
+        emitTri(pA, pC, pB);
+        return;
+    }
+
+    if (insideCount == 2) {
+        int a = insideIdx[0];
+        int b = insideIdx[1];
+        int c = outsideIdx[0];
+        int d = outsideIdx[1];
+
+        vec3 pAC = interp(pIn[a], pIn[c], vIn[a], vIn[c], iso);
+        vec3 pAD = interp(pIn[a], pIn[d], vIn[a], vIn[d], iso);
+        vec3 pBC = interp(pIn[b], pIn[c], vIn[b], vIn[c], iso);
+        vec3 pBD = interp(pIn[b], pIn[d], vIn[b], vIn[d], iso);
+
+        emitTri(pAC, pAD, pBD);
+        emitTri(pAC, pBD, pBC);
+        return;
+    }
+}
+
+void main() {
+    uint res = pc.params.x;
+    if (res < 2u) return;
+
+    g_res = res;
+    g_resMinus1 = float(res - 1u);
+
+    uvec3 cell = uvec3(gl_GlobalInvocationID.xyz);
+    if (cell.x >= res - 1u || cell.y >= res - 1u || cell.z >= res - 1u) return;
+
+    vec3 bmin = min(pc.boundsMin.xyz, pc.boundsMax.xyz);
+    vec3 bmax = max(pc.boundsMin.xyz, pc.boundsMax.xyz);
+    float invResMinus1 = 1.0 / max(1.0, float(res - 1u));
+    vec3 extent = max(bmax - bmin, vec3(1e-6));
+    g_bmin = bmin;
+    g_invExtent = 1.0 / extent;
+    g_cellSize = extent * invResMinus1;
+
+    // Cube corner grid coords
+    uvec3 c0 = cell;
+    uvec3 c1 = cell + uvec3(1u, 0u, 0u);
+    uvec3 c2 = cell + uvec3(1u, 1u, 0u);
+    uvec3 c3 = cell + uvec3(0u, 1u, 0u);
+    uvec3 c4 = cell + uvec3(0u, 0u, 1u);
+    uvec3 c5 = cell + uvec3(1u, 0u, 1u);
+    uvec3 c6 = cell + uvec3(1u, 1u, 1u);
+    uvec3 c7 = cell + uvec3(0u, 1u, 1u);
+
+    float v0 = sampleDensity(c0, res);
+    float v1 = sampleDensity(c1, res);
+    float v2 = sampleDensity(c2, res);
+    float v3 = sampleDensity(c3, res);
+    float v4 = sampleDensity(c4, res);
+    float v5 = sampleDensity(c5, res);
+    float v6 = sampleDensity(c6, res);
+    float v7 = sampleDensity(c7, res);
+
+    vec3 p0 = gridToWorld(vec3(c0), bmin, bmax, invResMinus1);
+    vec3 p1 = gridToWorld(vec3(c1), bmin, bmax, invResMinus1);
+    vec3 p2 = gridToWorld(vec3(c2), bmin, bmax, invResMinus1);
+    vec3 p3 = gridToWorld(vec3(c3), bmin, bmax, invResMinus1);
+    vec3 p4 = gridToWorld(vec3(c4), bmin, bmax, invResMinus1);
+    vec3 p5 = gridToWorld(vec3(c5), bmin, bmax, invResMinus1);
+    vec3 p6 = gridToWorld(vec3(c6), bmin, bmax, invResMinus1);
+    vec3 p7 = gridToWorld(vec3(c7), bmin, bmax, invResMinus1);
+
+    float iso = pc.iso.x;
+
+    float dmin = min(min(min(v0, v1), min(v2, v3)), min(min(v4, v5), min(v6, v7)));
+    float dmax = max(max(max(v0, v1), max(v2, v3)), max(max(v4, v5), max(v6, v7)));
+    if (dmax < iso || dmin >= iso) return;
+
+    // 6 tetrahedra decomposition along diagonal (0-6)
+    emitTetra(p0, p5, p1, p6, v0, v5, v1, v6, iso);
+    emitTetra(p0, p1, p2, p6, v0, v1, v2, v6, iso);
+    emitTetra(p0, p2, p3, p6, v0, v2, v3, v6, iso);
+    emitTetra(p0, p3, p7, p6, v0, v3, v7, v6, iso);
+    emitTetra(p0, p7, p4, p6, v0, v7, v4, v6, iso);
+    emitTetra(p0, p4, p5, p6, v0, v4, v5, v6, iso);
+}

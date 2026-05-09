@@ -1,0 +1,271 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct AnisotropyMatrixGpu {
+    vec4 col0;
+    vec4 col1;
+    vec4 col2;
+};
+
+layout(binding = 13) buffer AnisotropyBuffer {
+    AnisotropyMatrixGpu anisotropyMatrices[];
+};
+
+void eigenDecompositionSymmetric(mat3 A, out vec3 lambda, out mat3 R) {
+    A[0][1] = A[1][0] = (A[0][1] + A[1][0]) * 0.5;
+    A[0][2] = A[2][0] = (A[0][2] + A[2][0]) * 0.5;
+    A[1][2] = A[2][1] = (A[1][2] + A[2][1]) * 0.5;
+
+    R = mat3(1.0);
+
+    const int MAX_SWEEPS = 12;
+    for (int sweep = 0; sweep < MAX_SWEEPS; ++sweep) {
+        float maxOffDiag = 0.0;
+        int p = 0;
+        int q = 1;
+
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 3; ++j) {
+                float v = abs(A[i][j]);
+                if (v > maxOffDiag) {
+                    maxOffDiag = v;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+
+        if (maxOffDiag < 1e-6) {
+            break;
+        }
+
+        float app = A[p][p];
+        float apq = A[p][q];
+        float aqq = A[q][q];
+
+        float diff = aqq - app;
+        float theta = 0.5 * atan(2.0 * apq, abs(diff) < 1e-8 ? 1e-8 : diff);
+        float c = cos(theta);
+        float s = sin(theta);
+
+        float appNew = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        float aqqNew = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+
+        A[p][p] = appNew;
+        A[q][q] = aqqNew;
+        A[p][q] = 0.0;
+        A[q][p] = 0.0;
+
+        for (int i = 0; i < 3; ++i) {
+            if (i != p && i != q) {
+                float aip = A[i][p];
+                float aiq = A[i][q];
+                float aipNew = c * aip - s * aiq;
+                float aiqNew = s * aip + c * aiq;
+                A[i][p] = aipNew;
+                A[p][i] = aipNew;
+                A[i][q] = aiqNew;
+                A[q][i] = aiqNew;
+            }
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            float rip = R[i][p];
+            float riq = R[i][q];
+            R[i][p] = c * rip - s * riq;
+            R[i][q] = s * rip + c * riq;
+        }
+    }
+
+    lambda = vec3(A[0][0], A[1][1], A[2][2]);
+    lambda = max(lambda, vec3(1e-6));
+
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2 - i; ++j) {
+            if (lambda[j] < lambda[j + 1]) {
+                float tv = lambda[j];
+                lambda[j] = lambda[j + 1];
+                lambda[j + 1] = tv;
+
+                for (int k = 0; k < 3; ++k) {
+                    float te = R[k][j];
+                    R[k][j] = R[k][j + 1];
+                    R[k][j + 1] = te;
+                }
+            }
+        }
+    }
+
+    for (int j = 0; j < 3; ++j) {
+        for (int i = 0; i < 3; ++i) {
+            if (abs(R[i][j]) > 1e-6) {
+                if (R[i][j] < 0.0) {
+                    for (int k = 0; k < 3; ++k) {
+                        R[k][j] = -R[k][j];
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    if (enableAnisotropicKernel == 0u) {
+        float r2 = (0.25 * sphRadius) * (0.25 * sphRadius);
+        mat3 sphere = mat3(r2);
+        anisotropyMatrices[i].col0 = vec4(sphere[0], 0.0);
+        anisotropyMatrices[i].col1 = vec4(sphere[1], 0.0);
+        anisotropyMatrices[i].col2 = vec4(sphere[2], 0.0);
+        return;
+    }
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    if (pos.y < -1e8) {
+        float r2 = (0.25 * sphRadius) * (0.25 * sphRadius);
+        mat3 sphere = mat3(r2);
+        anisotropyMatrices[i].col0 = vec4(sphere[0], 0.0);
+        anisotropyMatrices[i].col1 = vec4(sphere[1], 0.0);
+        anisotropyMatrices[i].col2 = vec4(sphere[2], 0.0);
+        return;
+    }
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    vec3 weightedCenter = vec3(0.0);
+    float totalWeight = 0.0;
+
+    for (uint c = 0u; c < NEIGHBOR_CELLS_3D; ++c) {
+        vec3 nCellF = cellIdxF + CELL_OFFSETS[c];
+        if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+        uint cell = FlatCell(nCellF);
+        if (cell >= gridCount) continue;
+
+        uint start = safeCellStart(cell);
+        uint end = safeCellEnd(cell);
+
+        for (uint k = start; k < end; ++k) {
+            if (accepted >= limit) break;
+            uint j = sortedParticleIndices[k];
+            if (j >= numParticles) continue;
+            if (j == i) continue;
+
+            vec3 npos = particlesOut[j].Location.xyz;
+            vec3 r = pos - npos;
+            float rSq = dot(r, r);
+            if (rSq >= hSq) continue;
+
+            ++accepted;
+
+            float w = W_Poly6(r, h);
+            weightedCenter += npos * w;
+            totalWeight += w;
+        }
+
+        if (accepted >= limit) break;
+    }
+
+    weightedCenter /= max(totalWeight, 1e-6);
+
+    accepted = 0u;
+    totalWeight = 0.0;
+
+    mat3 cov = mat3(0.0);
+
+    for (uint c = 0u; c < NEIGHBOR_CELLS_3D; ++c) {
+        vec3 nCellF = cellIdxF + CELL_OFFSETS[c];
+        if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+        uint cell = FlatCell(nCellF);
+        if (cell >= gridCount) continue;
+
+        uint start = safeCellStart(cell);
+        uint end = safeCellEnd(cell);
+
+        for (uint k = start; k < end; ++k) {
+            if (accepted >= limit) break;
+            uint j = sortedParticleIndices[k];
+            if (j >= numParticles) continue;
+            if (j == i) continue;
+
+            vec3 npos = particlesOut[j].Location.xyz;
+            vec3 r = pos - npos;
+            float rSq = dot(r, r);
+            if (rSq >= hSq) continue;
+
+            ++accepted;
+
+            float w = W_Poly6(r, h);
+            vec3 dx = npos - weightedCenter;
+            cov += w * mat3(dx * dx.x, dx * dx.y, dx * dx.z);
+            totalWeight += w;
+        }
+
+        if (accepted >= limit) break;
+    }
+
+    cov /= max(totalWeight, 1e-6);
+
+    float fluidParticleRadius = 0.25 * sphRadius;
+    float minThickness = fluidParticleRadius * fluidParticleRadius * 0.01;
+    cov[0][0] += minThickness;
+    cov[1][1] += minThickness;
+    cov[2][2] += minThickness;
+
+    vec3 lambda;
+    mat3 R;
+    eigenDecompositionSymmetric(cov, lambda, R);
+
+    float baseRadius = fluidParticleRadius * max(0.0, anisotropicBaseRadiusScale);
+    float ratioMax = max(1.0, anisotropicMaxRatio);
+    float absMin = max(0.0, anisotropicMinScale);
+    float absMax = max(0.0, anisotropicMaxScale);
+    float n_e = max(0.0, anisotropicNeighborThreshold);
+
+    vec3 normLambda = lambda / max(lambda.x, 1e-6);
+    float minNorm = 1.0 / (ratioMax * ratioMax);
+    normLambda = clamp(normLambda, vec3(minNorm), vec3(1.0));
+
+    vec3 sigma = baseRadius * pow(normLambda, vec3(0.25));
+    sigma = clamp(sigma, vec3(absMin * baseRadius), vec3(absMax * baseRadius));
+
+    if (n_e > 0.0 && float(accepted) < n_e) {
+        float alpha = clamp(float(accepted) / n_e, 0.0, 1.0);
+        float w = sqrt(alpha);
+        sigma = mix(vec3(baseRadius), sigma, w);
+    }
+
+    mat3 Sigma2 = mat3(
+        sigma.x * sigma.x, 0.0, 0.0,
+        0.0, sigma.y * sigma.y, 0.0,
+        0.0, 0.0, sigma.z * sigma.z
+    );
+
+    mat3 finalCov = R * Sigma2 * transpose(R);
+
+    bool ok = true;
+    if (any(isnan(finalCov[0])) || any(isnan(finalCov[1])) || any(isnan(finalCov[2])) ||
+        any(isinf(finalCov[0])) || any(isinf(finalCov[1])) || any(isinf(finalCov[2]))) {
+        ok = false;
+    }
+
+    if (!ok) {
+        float r2 = fluidParticleRadius * fluidParticleRadius;
+        finalCov = mat3(r2);
+    }
+
+    anisotropyMatrices[i].col0 = vec4(finalCov[0], 0.0);
+    anisotropyMatrices[i].col1 = vec4(finalCov[1], 0.0);
+    anisotropyMatrices[i].col2 = vec4(finalCov[2], 0.0);
+}

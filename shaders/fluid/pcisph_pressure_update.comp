@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pcisph_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    float h2 = max(dt * dt, 1e-12);
+    float invH2 = 1.0 / h2;
+
+    float densityAdv = pcisphDensityAdv[i];
+
+    float p = pcisphPressure[i];
+    float deltaP = invH2 * pcisphScalingFactor * (densityAdv - 1.0);
+
+    float omega = 0.35;
+    deltaP *= omega;
+
+    float maxDelta = 2e5;
+    deltaP = clamp(deltaP, -maxDelta, maxDelta);
+
+    p += deltaP;
+    pcisphPressure[i] = clamp(p, 0.0, 1e7);
+}

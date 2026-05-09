@@ -1,0 +1,98 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_WCSPH
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+float poly6Kernel(float r, float h) {
+    if (r >= h) return 0.0;
+    float h2 = h * h;
+    float diff = h2 - r * r;
+    float h4 = h2 * h2;
+    float h8 = h4 * h4;
+    float h9 = h8 * h;
+    float scale = 315.0 / (64.0 * PI * max(h9, 1e-12));
+    return scale * diff * diff * diff;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    bool isGhostI = (i >= numFluidParticles);
+
+    if (isGhostI) {
+        particlesOut[i].Velocity.w = restDensity;
+        wcsphPressure[i] = 0.0;
+        return;
+    }
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    float gridCount1DF = float(uint(spaceSize / GRID_CELL_SIZE) + 8u);
+    if (cellIdxF.x < 0.0 || cellIdxF.y < 0.0 || cellIdxF.z < 0.0 || cellIdxF.x >= gridCount1DF || cellIdxF.y >= gridCount1DF || cellIdxF.z >= gridCount1DF) {
+        particlesOut[i].Velocity.w = restDensity;
+        wcsphPressure[i] = 0.0;
+        return;
+    }
+
+    uint cell = FlatCell(cellIdxF);
+    if (cell >= gridCount) {
+        particlesOut[i].Velocity.w = restDensity;
+        wcsphPressure[i] = 0.0;
+        return;
+    }
+
+    float m = 1.0;
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    float density = 0.0;
+    float nearDensity = 0.0;
+
+    int rangeCells = int(ceil(h / GRID_CELL_SIZE));
+    rangeCells = clamp(rangeCells, 1, 4);
+
+    for (int dz = -rangeCells; dz <= rangeCells && accepted < limit; ++dz) {
+        for (int dy = -rangeCells; dy <= rangeCells && accepted < limit; ++dy) {
+            for (int dx = -rangeCells; dx <= rangeCells && accepted < limit; ++dx) {
+                vec3 nCellF = cellIdxF + vec3(float(dx), float(dy), float(dz));
+                if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+                uint c = FlatCell(nCellF);
+                if (c >= gridCount) continue;
+
+                uint start = safeCellStart(c);
+                uint end = safeCellEnd(c);
+
+                for (uint k = start; k < end; ++k) {
+                    if (accepted >= limit) break;
+                    uint j = sortedParticleIndices[k];
+                    if (isGhostI && j >= numFluidParticles) continue;
+                    if (j == i) continue;
+
+                    vec3 r = pos - particlesOut[j].Location.xyz;
+                    float rSq = dot(r, r);
+                    if (rSq >= hSq) continue;
+
+                    float rLen = sqrt(max(rSq, 0.0));
+                    density += m * poly6Kernel(rLen, h);
+                    nearDensity += m * nearDensityKernel(rLen, h);
+                    ++accepted;
+                }
+            }
+        }
+    }
+
+    density += m * poly6Kernel(0.0, h);
+    nearDensity += m * nearDensityKernel(0.0, h);
+
+    particlesOut[i].Velocity.w = density;
+    wcsphPressure[i] = nearDensity;
+}

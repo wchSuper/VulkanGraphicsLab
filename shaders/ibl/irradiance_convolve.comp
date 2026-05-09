@@ -1,0 +1,70 @@
+#version 450
+
+// UE4-style IBL diffuse irradiance: cos-weighted hemisphere convolution of the
+// environment cubemap. Produces a 32x32x6 cubemap that can be sampled by N
+// for the diffuse indirect term: L_d(N) = (1/pi) * integral(Li * cosTheta).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Input: the environment cubemap (mipmapped or not).
+layout(set = 0, binding = 0) uniform samplerCube environmentMap;
+// Output: write to cubemap as a 2D array of 6 layers.
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray dst;
+
+const float PI = 3.14159265358979323846;
+
+// Convert (face, uv in [0,1]) to a world-space direction on the cube.
+vec3 directionFromCubeUV(int face, vec2 uv) {
+    // Map uv [0,1] -> [-1,1].
+    vec2 c = uv * 2.0 - 1.0;
+    vec3 d;
+    // Match conventions used by Vulkan cube sampling (+X,-X,+Y,-Y,+Z,-Z).
+    if      (face == 0) d = vec3( 1.0, -c.y, -c.x); // +X
+    else if (face == 1) d = vec3(-1.0, -c.y,  c.x); // -X
+    else if (face == 2) d = vec3( c.x,  1.0,  c.y); // +Y
+    else if (face == 3) d = vec3( c.x, -1.0, -c.y); // -Y
+    else if (face == 4) d = vec3( c.x, -c.y,  1.0); // +Z
+    else                d = vec3(-c.x, -c.y, -1.0); // -Z
+    return normalize(d);
+}
+
+void main() {
+    ivec3 dstSize = imageSize(dst);
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (coord.x >= dstSize.x || coord.y >= dstSize.y || coord.z >= dstSize.z) return;
+
+    vec2 uv = (vec2(coord.xy) + 0.5) / vec2(dstSize.xy);
+    vec3 N = directionFromCubeUV(coord.z, uv);
+
+    // Build a tangent basis around N.
+    vec3 up = abs(N.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 right = normalize(cross(up, N));
+    up = normalize(cross(N, right));
+
+    vec3 irradiance = vec3(0.0);
+    // Solid-angle sampling over the hemisphere.
+    // sampleDelta of 0.025 is ~6400 samples, enough quality for a 32x32 target.
+    const float sampleDelta = 0.025;
+    float sampleCount = 0.0;
+
+    for (float phi = 0.0; phi < 2.0 * PI; phi += sampleDelta) {
+        for (float theta = 0.0; theta < 0.5 * PI; theta += sampleDelta) {
+            float sinTheta = sin(theta);
+            float cosTheta = cos(theta);
+            vec3 tangentSample = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+            vec3 sampleVec = tangentSample.x * right + tangentSample.y * up + tangentSample.z * N;
+
+            // Lambert cosine-weighted BRDF; sinTheta accounts for the hemispheric dA.
+            // Clamp HDR peaks so very bright cloud pixels don't alias through
+            // the 0.025-rad regular grid and produce direction-dependent
+            // variance in the 32x32 irradiance cubemap that surfaces as
+            // diffuse-side light spots on smooth-shaded meshes.
+            vec3 sampleRadiance = min(texture(environmentMap, sampleVec).rgb, vec3(5.0));
+            irradiance += sampleRadiance * cosTheta * sinTheta;
+            sampleCount += 1.0;
+        }
+    }
+
+    irradiance = PI * irradiance / sampleCount;
+    imageStore(dst, coord, vec4(irradiance, 1.0));
+}

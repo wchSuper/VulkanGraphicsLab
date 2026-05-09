@@ -1,0 +1,90 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    float newbornTicks = max(particlesIn[i].TmpVelocity.w - 1.0, 0.0);
+
+    float particleRadius = sphRadius * 0.25;
+    vec3 minPos = vec3(boxClampX.x + particleRadius, boxClampY.x + particleRadius, boxClampZ.x + particleRadius);
+    vec3 maxPos = vec3(boxClampX.y - particleRadius, boxClampY.y - particleRadius, boxClampZ.y - particleRadius);
+
+    vec3 v = particlesIn[i].Velocity.xyz + gravity * dt;
+    vec3 p0Raw = particlesIn[i].Location.xyz;
+    if (p0Raw.y < -1e8) {
+        particlesOut[i] = particlesIn[i];
+        particlesOut[i].DeltaLocation = vec4(0.0);
+        particlesOut[i].TmpVelocity = vec4(0.0);
+        return;
+    }
+    vec3 p0 = clamp(p0Raw, minPos, maxPos);
+    p0 = applyInnerBoundsClamp(p0, particleRadius);
+    vec3 snapDelta = p0 - p0Raw;
+    float snap2 = dot(snapDelta, snapDelta);
+    float snapThresh = 0.25 * particleRadius;
+    snapThresh *= snapThresh;
+    if (snap2 > snapThresh) {
+        vec3 snapAxis = vec3(
+            (abs(snapDelta.x) > 1e-9) ? 1.0 : 0.0,
+            (abs(snapDelta.y) > 1e-9) ? 1.0 : 0.0,
+            (abs(snapDelta.z) > 1e-9) ? 1.0 : 0.0
+        );
+        v = v * (vec3(1.0) - snapAxis);
+    }
+    vec3 p = p0 + v * dt;
+
+    vec3 pc = clamp(p, minPos, maxPos);
+    vec3 pcInner = applyInnerBoundsClamp(pc, particleRadius);
+    if (dot(pcInner - pc, pcInner - pc) > 1e-12) {
+        uint innerType = innerBoundsParams.x;
+        float innerR = innerBoundsCenterRadius.w;
+        if (innerType != 0u && innerR > 0.0) {
+            vec3 c = innerBoundsCenterRadius.xyz;
+            float maxR = max(0.0, innerR - particleRadius);
+            if (maxR > 0.0) {
+                if (innerType == 1u) {
+                    vec3 d = pcInner - c;
+                    float l2 = dot(d, d);
+                    if (l2 > 1e-12) {
+                        vec3 n = d * inversesqrt(l2);
+                        float vn = dot(v, n);
+                        if (vn > 0.0) v -= n * vn;
+                    }
+                } else if (innerType == 2u) {
+                    uint axis = innerBoundsParams.y;
+                    vec3 nAxis = (axis == 0u) ? vec3(1.0, 0.0, 0.0) : ((axis == 1u) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+                    vec3 d = pcInner - c;
+                    vec3 radial = d - nAxis * dot(d, nAxis);
+                    float l2 = dot(radial, radial);
+                    if (l2 > 1e-12) {
+                        vec3 n = radial * inversesqrt(l2);
+                        float vn = dot(v, n);
+                        if (vn > 0.0) v -= n * vn;
+                    }
+                }
+            }
+        }
+        pc = pcInner;
+    }
+    float eps = 1e-4;
+    if (pc.x <= minPos.x + eps && v.x < 0.0) v.x = 0.0;
+    if (pc.x >= maxPos.x - eps && v.x > 0.0) v.x = 0.0;
+    if (pc.y <= minPos.y + eps && v.y < 0.0) v.y = 0.0;
+    if (pc.y >= maxPos.y - eps && v.y > 0.0) v.y = 0.0;
+    if (pc.z <= minPos.z + eps && v.z < 0.0) v.z = 0.0;
+    if (pc.z >= maxPos.z - eps && v.z > 0.0) v.z = 0.0;
+
+    particlesOut[i].Velocity.xyz = v;
+    particlesOut[i].Velocity.w = particlesIn[i].Velocity.w;
+
+    particlesOut[i].Location.xyz = pc;
+    particlesOut[i].Location.w = 0.0;
+
+    particlesOut[i].DeltaLocation = vec4(0.0);
+    particlesOut[i].TmpVelocity = vec4(0.0, 0.0, 0.0, newbornTicks);
+}

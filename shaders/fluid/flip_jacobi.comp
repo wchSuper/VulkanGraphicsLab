@@ -1,0 +1,151 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+float readPressure(uint idx) {
+    return (pc.pingpong == 0u) ? pressure0[idx] : pressure1[idx];
+}
+
+void writePressure(uint idx, float v) {
+    if (pc.pingpong == 0u) pressure1[idx] = v;
+    else pressure0[idx] = v;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uvec3 res = grid.resolution.xyz;
+    uint N = res.x * res.y * res.z;
+    if (idx >= N) return;
+
+    if (gridVel[idx].w <= 0.0) {
+        writePressure(idx, 0.0);
+        return;
+    }
+
+    uint x = idx % res.x;
+    uint y = (idx / res.x) % res.y;
+    uint z = idx / (res.x * res.y);
+
+    ivec3 c = ivec3(int(x), int(y), int(z));
+
+    uint phase = (pc.pingpong & 1u);
+    uint parity = (x + y + z) & 1u;
+    if (parity != phase) {
+        writePressure(idx, readPressure(idx));
+        return;
+    }
+
+    bool hasL = (x > 0u);
+    bool hasR = (x + 1u < res.x);
+    bool hasD = (y > 0u);
+    bool hasU = (y + 1u < res.y);
+    bool hasB = (z > 0u);
+    bool hasF = (z + 1u < res.z);
+
+    ivec3 cL = hasL ? ivec3(c.x - 1, c.y, c.z) : c;
+    ivec3 cR = hasR ? ivec3(c.x + 1, c.y, c.z) : c;
+    ivec3 cD = hasD ? ivec3(c.x, c.y - 1, c.z) : c;
+    ivec3 cU = hasU ? ivec3(c.x, c.y + 1, c.z) : c;
+    ivec3 cB = hasB ? ivec3(c.x, c.y, c.z - 1) : c;
+    ivec3 cF = hasF ? ivec3(c.x, c.y, c.z + 1) : c;
+
+    uint iL = gridIndex(uvec3(cL), res);
+    uint iR = gridIndex(uvec3(cR), res);
+    uint iD = gridIndex(uvec3(cD), res);
+    uint iU = gridIndex(uvec3(cU), res);
+    uint iB = gridIndex(uvec3(cB), res);
+    uint iF = gridIndex(uvec3(cF), res);
+
+    float pL = readPressure(iL);
+    float pR = readPressure(iR);
+    float pD = readPressure(iD);
+    float pU = readPressure(iU);
+    float pB = readPressure(iB);
+    float pF = readPressure(iF);
+
+    float pC = readPressure(idx);
+
+    float beta = 0.0;
+    float sumN = 0.0;
+
+    // WaterSim behavior: diagonal counts all non-solid neighbors;
+    // off-diagonals only connect to fluid neighbors (air treated as p=0).
+    if (hasL) {
+        beta += 1.0;
+        if (gridVel[iL].w > 0.0) sumN += pL;
+    }
+    if (hasR) {
+        beta += 1.0;
+        if (gridVel[iR].w > 0.0) sumN += pR;
+    }
+    if (hasD) {
+        beta += 1.0;
+        if (gridVel[iD].w > 0.0) sumN += pD;
+    }
+    if (hasU) {
+        beta += 1.0;
+        if (gridVel[iU].w > 0.0) sumN += pU;
+    }
+    if (hasB) {
+        beta += 1.0;
+        if (gridVel[iB].w > 0.0) sumN += pB;
+    }
+    if (hasF) {
+        beta += 1.0;
+        if (gridVel[iF].w > 0.0) sumN += pF;
+    }
+
+    if (beta <= 1e-8) {
+        writePressure(idx, 0.0);
+        return;
+    }
+
+    vec3 h = max(vec3(1e-6), grid.cellSize.xyz);
+    float invHx2 = 1.0 / (h.x * h.x);
+    float invHy2 = 1.0 / (h.y * h.y);
+    float invHz2 = 1.0 / (h.z * h.z);
+
+    beta = 0.0;
+    sumN = 0.0;
+
+    // Discrete Laplacian weights for non-cubic cells.
+    // Neumann at domain boundary: omit missing neighbor contribution.
+    // Free-surface: air treated as Dirichlet p=0, so it contributes only to the diagonal.
+    if (hasL) {
+        beta += invHx2;
+        if (gridVel[iL].w > 0.0) sumN += invHx2 * pL;
+    }
+    if (hasR) {
+        beta += invHx2;
+        if (gridVel[iR].w > 0.0) sumN += invHx2 * pR;
+    }
+    if (hasD) {
+        beta += invHy2;
+        if (gridVel[iD].w > 0.0) sumN += invHy2 * pD;
+    }
+    if (hasU) {
+        beta += invHy2;
+        if (gridVel[iU].w > 0.0) sumN += invHy2 * pU;
+    }
+    if (hasB) {
+        beta += invHz2;
+        if (gridVel[iB].w > 0.0) sumN += invHz2 * pB;
+    }
+    if (hasF) {
+        beta += invHz2;
+        if (gridVel[iF].w > 0.0) sumN += invHz2 * pF;
+    }
+
+    if (beta <= 1e-8) {
+        writePressure(idx, 0.0);
+        return;
+    }
+
+    float rhs = divergence[idx] / max(ubo.dt, 1e-6);
+    float pNew = (sumN - rhs) / beta;
+    float omega = 1.7;
+    float p = pC + omega * (pNew - pC);
+    writePressure(idx, p);
+}

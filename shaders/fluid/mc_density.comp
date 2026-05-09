@@ -1,0 +1,106 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer ParticleBuffer {
+    vec4 data[];
+} particles;
+
+layout(binding = 1, std430) buffer DensityBuffer {
+    coherent uint density[];
+} outDensity;
+
+layout(push_constant) uniform PushConstants {
+    vec4 boundsMin;
+    vec4 boundsMax;
+    uvec4 params; // x=gridRes, y=particleCount, z=particleStrideBytes, w=weightScale
+    vec4 aux;     // x=particleRadius
+} pc;
+
+uint flatten(uvec3 c, uint res) {
+    return c.x + c.y * res + c.z * res * res;
+}
+
+vec3 gridToWorld(uvec3 c, vec3 bmin, vec3 cellSize) {
+    return bmin + vec3(c) * cellSize;
+}
+
+float kernelWeight(float r2, float h2) {
+    float t = 1.0 - r2 / h2;
+    if (t <= 0.0) return 0.0;
+    return t * t * t;
+}
+
+void atomicAddDensity(uvec3 c, uint res, float w) {
+    if (c.x >= res || c.y >= res || c.z >= res) return;
+    uint idx = flatten(c, res);
+    uint addv = uint(clamp(w, 0.0, 1e9) * float(pc.params.w));
+    if (addv == 0u) return;
+    atomicAdd(outDensity.density[idx], addv);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.params.y) return;
+
+    uint strideVec4 = max(1u, pc.params.z / 16u);
+    uint baseParticle = i * strideVec4;
+
+    vec3 pos = particles.data[baseParticle + 0u].xyz;
+
+    vec3 bmin = min(pc.boundsMin.xyz, pc.boundsMax.xyz);
+    vec3 bmax = max(pc.boundsMin.xyz, pc.boundsMax.xyz);
+    vec3 extent = max(bmax - bmin, vec3(1e-6));
+
+    float invResMinus1 = 1.0 / max(1.0, float(pc.params.x - 1u));
+    vec3 cellSize = extent * invResMinus1;
+    float cellVol = max(1e-12, cellSize.x * cellSize.y * cellSize.z);
+    float pr = max(1e-6, pc.aux.x);
+    float particleVol = 4.18879020479 * pr * pr * pr;
+    float volScale = particleVol / cellVol;
+
+    vec3 coord = (pos - bmin) / extent * float(pc.params.x - 1u);
+
+    if (any(lessThan(coord, vec3(0.0))) || any(greaterThan(coord, vec3(float(pc.params.x - 1u))))) {
+        return;
+    }
+
+    float supportRadius = max(pr * 2.35, max(max(cellSize.x, cellSize.y), cellSize.z) * 1.5);
+    float h2 = supportRadius * supportRadius;
+    ivec3 minCell = clamp(
+        ivec3(floor((pos - vec3(supportRadius) - bmin) / cellSize)),
+        ivec3(0),
+        ivec3(int(pc.params.x) - 1));
+    ivec3 maxCell = clamp(
+        ivec3(ceil((pos + vec3(supportRadius) - bmin) / cellSize)),
+        ivec3(0),
+        ivec3(int(pc.params.x) - 1));
+
+    float kernelSum = 0.0;
+    for (int z = minCell.z; z <= maxCell.z; z++) {
+        for (int y = minCell.y; y <= maxCell.y; y++) {
+            for (int x = minCell.x; x <= maxCell.x; x++) {
+                uvec3 c = uvec3(x, y, z);
+                vec3 d = gridToWorld(c, bmin, cellSize) - pos;
+                kernelSum += kernelWeight(dot(d, d), h2);
+            }
+        }
+    }
+
+    if (kernelSum <= 1e-8) {
+        atomicAddDensity(uvec3(clamp(ivec3(floor(coord + vec3(0.5))), ivec3(0), ivec3(int(pc.params.x) - 1))), pc.params.x, volScale);
+        return;
+    }
+
+    for (int z = minCell.z; z <= maxCell.z; z++) {
+        for (int y = minCell.y; y <= maxCell.y; y++) {
+            for (int x = minCell.x; x <= maxCell.x; x++) {
+                uvec3 c = uvec3(x, y, z);
+                vec3 d = gridToWorld(c, bmin, cellSize) - pos;
+                float w = kernelWeight(dot(d, d), h2);
+                if (w <= 0.0) continue;
+                atomicAddDensity(c, pc.params.x, volScale * (w / kernelSum));
+            }
+        }
+    }
+}

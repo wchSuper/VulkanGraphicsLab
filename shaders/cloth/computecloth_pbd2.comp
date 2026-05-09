@@ -1,0 +1,146 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+
+struct ClothPoint {
+    vec4 pos;
+    vec4 vel;
+    vec4 deltaPos;
+};
+
+struct Vertex {
+    vec3 position;
+    vec3 normal;
+    vec2 texCoord;
+    vec4 tangent;
+    vec4 color;
+};
+
+layout(std140, binding = 0) uniform UniformSimBuffer {
+    float deltaT;
+    float particleMass;
+    float damping;
+    float pad0;
+
+    float restDistH;
+    float restDistV;
+    float restDistShear;
+    float pad1;
+
+    vec4 gravity;
+    ivec2 particleCount;
+    ivec2 pad2;
+    vec4 boundsMin;
+    vec4 boundsMax;
+
+    vec4 sphereCenterRadius;
+    vec4 sphereParams;
+    vec4 miscParams;
+} params;
+
+layout(std430, binding = 1) buffer ParticleIn {
+    ClothPoint particleIn[];
+};
+
+layout(std430, binding = 2) buffer ParticleOut {
+    ClothPoint particleOut[];
+};
+
+layout(scalar, binding = 3) buffer VertexOut {
+    Vertex vertices[];
+};
+
+layout(std430, binding = 4) buffer PinBuffer {
+    uint pins[];
+};
+
+layout(local_size_x = 10, local_size_y = 10) in;
+
+vec3 solveDistance(vec3 xi, float wi, vec3 xj, float wj, float restLen) {
+    vec3 d = xi - xj;
+    float L = length(d);
+    if (L < 1e-6) return vec3(0.0);
+    float C = L - restLen;
+    float wsum = wi + wj;
+    if (wsum <= 0.0) return vec3(0.0);
+    vec3 n = d / L;
+    return -(wi / wsum) * C * n;
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= uint(params.particleCount.x) || id.y >= uint(params.particleCount.y)) {
+        return;
+    }
+
+    uint index = id.y * uint(params.particleCount.x) + id.x;
+    uint count = uint(params.particleCount.x) * uint(params.particleCount.y);
+    if (index >= count) {
+        return;
+    }
+
+    // Pin top row
+    if (params.miscParams.x > 0.5 && pins[index] != 0u) {
+        particleOut[index].deltaPos = vec4(0.0);
+        particleOut[index].vel = vec4(0.0);
+        return;
+    }
+
+    float invM = 1.0 / max(params.particleMass, 1e-6);
+    int W = params.particleCount.x;
+    int H = params.particleCount.y;
+    int ix = int(id.x);
+    int iy = int(id.y);
+
+    vec3 pos = particleOut[index].pos.xyz;
+    vec3 targetPos = pos;
+
+    vec3 totalDelta = vec3(0.0);
+
+    // Stretch (horizontal / vertical)
+    if (ix + 1 < W) {
+        uint j = uint(iy * W + (ix + 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistH);
+    }
+    if (ix - 1 >= 0) {
+        uint j = uint(iy * W + (ix - 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistH);
+    }
+    if (iy + 1 < H) {
+        uint j = uint((iy + 1) * W + ix);
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistV);
+    }
+    if (iy - 1 >= 0) {
+        uint j = uint((iy - 1) * W + ix);
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistV);
+    }
+
+    // Shear (diagonals)
+    if (ix + 1 < W && iy + 1 < H) {
+        uint j = uint((iy + 1) * W + (ix + 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistShear);
+    }
+    if (ix - 1 >= 0 && iy + 1 < H) {
+        uint j = uint((iy + 1) * W + (ix - 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistShear);
+    }
+    if (ix - 1 >= 0 && iy - 1 >= 0) {
+        uint j = uint((iy - 1) * W + (ix - 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistShear);
+    }
+    if (ix + 1 < W && iy - 1 >= 0) {
+        uint j = uint((iy - 1) * W + (ix + 1));
+        totalDelta += solveDistance(pos, invM, particleOut[j].pos.xyz, invM, params.restDistShear);
+    }
+
+    targetPos = pos + totalDelta;
+
+    float dt = max(params.deltaT, 1e-6);
+    vec3 oldPos = particleIn[index].pos.xyz;
+    vec3 vNew = (targetPos - oldPos) / dt;
+
+    float damp = clamp(params.damping, 0.0, 0.99);
+    vNew *= (1.0 - damp);
+
+    particleOut[index].vel = vec4(vNew, 0.0);
+    particleOut[index].deltaPos = vec4(targetPos - pos, 0.0);
+}

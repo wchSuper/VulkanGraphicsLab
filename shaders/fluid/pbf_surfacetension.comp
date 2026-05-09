@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+    if (enableSurfaceTension == 0u) return;
+    if (particlesOut[i].TmpVelocity.w > 0.5) return;
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    if (pos.y < -1e8) return;
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+    float h2 = hSq;
+    float lapC = 945.0 / (32.0 * PI * pow(h, 9.0));
+
+    vec3 colorFieldGrad = vec3(0.0);
+    float colorFieldLaplacian = 0.0;
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    float thresh = max(0.0, surfaceTensionThreshold);
+    float sigma = max(0.0, surfaceTensionCoefficient);
+
+    for (uint c = 0u; c < NEIGHBOR_CELLS_3D; ++c) {
+        vec3 nCellF = cellIdxF + CELL_OFFSETS[c];
+        if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+        uint cell = FlatCell(nCellF);
+        if (cell >= gridCount) continue;
+
+        uint start = safeCellStart(cell);
+        uint end = safeCellEnd(cell);
+
+        for (uint k = start; k < end; ++k) {
+            if (accepted >= limit) break;
+            uint j = sortedParticleIndices[k];
+            if (j >= numParticles) continue;
+            if (j == i) continue;
+            if (particlesOut[j].TmpVelocity.w > 0.5) continue;
+
+            vec3 r = pos - particlesOut[j].Location.xyz;
+            float rSq = dot(r, r);
+            if (rSq >= hSq) continue;
+
+            ++accepted;
+
+            float rho_j = max(particlesOut[j].Velocity.w, 1e-6);
+            float invRho = restDensity / rho_j;
+
+            vec3 grad = Grad_W_Spiky(r, h);
+            colorFieldGrad += invRho * grad;
+
+            float rij2 = rSq;
+            if (rij2 > 1e-8 && rij2 < hSq) {
+                float laplacian_kernel = lapC * (h2 - rij2) * (3.0 * h2 - 7.0 * rij2);
+                colorFieldLaplacian += invRho * laplacian_kernel;
+            }
+        }
+
+        if (accepted >= limit) break;
+    }
+
+    float gradMag = length(colorFieldGrad);
+    if (gradMag > thresh && gradMag > 1e-8 && sigma > 0.0) {
+        vec3 n = colorFieldGrad / gradMag;
+        float curvature = -colorFieldLaplacian / gradMag;
+        vec3 surfaceTensionForce = -sigma * curvature * n;
+        particlesOut[i].Velocity.xyz += surfaceTensionForce * dt;
+    }
+}

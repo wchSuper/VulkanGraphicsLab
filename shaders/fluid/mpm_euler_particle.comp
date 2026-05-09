@@ -1,0 +1,60 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_float : require
+#include "fluid/mpm_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(particleCount)) return;
+
+    Particle p = particlesIn[i];
+    vec3 x_mpm = world_to_mpm(p.Location.xyz);
+
+    Fs F = FsIn[i];
+    mat3 fs = mat3(F.fs1.xyz, F.fs2.xyz, F.fs3.xyz);
+
+    float J = determinant(fs);
+    J = max(J, 1e-6);
+
+    mat3 F_T = transpose(fs);
+    mat3 F_inv_T = inverse(F_T);
+
+    mat3 dPsidF;
+    if (elastic_model == 1) {
+        dPsidF = elastic_lambda * log(J) * F_inv_T;
+    } else {
+        mat3 F_minus_F_inv_T = fs - F_inv_T;
+        mat3 P_term_0 = elastic_mu * F_minus_F_inv_T;
+        mat3 P_term_1 = elastic_lambda * log(J) * F_inv_T;
+        dPsidF = P_term_0 + P_term_1;
+    }
+
+    mat3 tau = dPsidF * F_T;
+
+    ivec3 base = ivec3(floor(x_mpm * INV_DX)) - ivec3(1);
+    base = max(base, ivec3(0));
+    base = min(base, GRID_RESOLUTION - ivec3(4));
+
+    for (int gx = 0; gx < 4; ++gx) {
+        for (int gy = 0; gy < 4; ++gy) {
+            for (int gz = 0; gz < 4; ++gz) {
+                ivec3 cell_index_3d = base + ivec3(gx, gy, gz);
+                int cell_index_1d = index_3d_to_1d(cell_index_3d);
+
+                if (grid[cell_index_1d].vel_mass.w <= 0.0) {
+                    continue;
+                }
+
+                vec3 xi = vec3(cell_index_3d) * DX;
+                vec3 gradw = grad_wip(x_mpm, xi, INV_DX);
+                vec3 force_tem = tau * gradw;
+
+                atomicAdd(grid[cell_index_1d].force_pad.x, force_tem.x);
+                atomicAdd(grid[cell_index_1d].force_pad.y, force_tem.y);
+                atomicAdd(grid[cell_index_1d].force_pad.z, force_tem.z);
+            }
+        }
+    }
+}

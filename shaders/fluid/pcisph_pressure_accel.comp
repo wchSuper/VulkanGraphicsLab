@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pcisph_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    vec3 pos0 = particlesOut[i].Location.xyz;
+    vec3 pos = pos0;
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos0 - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    float volume = pcisphParticleVolume;
+
+    float p_i = pcisphPressure[i];
+
+    vec3 acc = vec3(0.0);
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    for (uint c = 0u; c < NEIGHBOR_CELLS_3D; ++c) {
+        vec3 nCellF = cellIdxF + CELL_OFFSETS[c];
+        if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+        uint cell = FlatCell(nCellF);
+        if (cell >= gridCount) continue;
+
+        uint start = safeCellStart(cell);
+        uint end = safeCellEnd(cell);
+
+        for (uint k = start; k < end; ++k) {
+            if (accepted >= limit) break;
+            uint j = sortedParticleIndices[k];
+            if (j >= numParticles) continue;
+            if (j == i) continue;
+
+            vec3 r = pos - particlesOut[j].Location.xyz;
+            float rSq = dot(r, r);
+            if (rSq >= hSq) continue;
+
+            ++accepted;
+
+            float p_j = pcisphPressure[j];
+            vec3 grad = Grad_W_Cubic(r, h);
+            acc += -volume * (p_i + p_j) * grad;
+        }
+
+        if (accepted >= limit) break;
+    }
+
+    pcisphPressureAccel[i] = vec4(acc, 0.0);
+}

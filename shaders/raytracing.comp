@@ -1,0 +1,289 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D outputImage;
+
+layout(set = 0, binding = 1) uniform CameraUBO {
+    mat4 viewInverse;
+    mat4 projInverse;
+    vec3 cameraPos;
+    float time;
+} camera;
+
+// Scene data
+struct Sphere {
+    vec3 center;
+    float radius;
+    vec3 albedo;
+    float metallic;
+    vec3 emission;
+    float roughness;
+};
+
+struct Plane {
+    vec3 normal;
+    float distance;
+    vec3 albedo;
+    float metallic;
+};
+
+layout(set = 0, binding = 2) uniform SceneUBO {
+    Sphere spheres[16];
+    Plane planes[4];
+    int numSpheres;
+    int numPlanes;
+    int maxBounces;
+    int samplesPerPixel;
+    vec3 sunDirection;
+    float sunIntensity;
+    vec3 skyColorZenith;
+    float pad1;
+    vec3 skyColorHorizon;
+    float pad2;
+} scene;
+
+struct Ray {
+    vec3 origin;
+    vec3 direction;
+};
+
+struct HitInfo {
+    bool hit;
+    float t;
+    vec3 position;
+    vec3 normal;
+    vec3 albedo;
+    float metallic;
+    float roughness;
+    vec3 emission;
+};
+
+// Random number generation
+uint rngState;
+
+uint pcgHash(uint inputVal) {
+    uint state = inputVal * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float randomFloat() {
+    rngState = pcgHash(rngState);
+    return float(rngState) / 4294967295.0;
+}
+
+vec3 randomInUnitSphere() {
+    float z = randomFloat() * 2.0 - 1.0;
+    float a = randomFloat() * 6.28318530718;
+    float r = sqrt(1.0 - z * z);
+    return vec3(r * cos(a), r * sin(a), z);
+}
+
+vec3 randomHemisphere(vec3 normal) {
+    vec3 inSphere = randomInUnitSphere();
+    if (dot(inSphere, normal) < 0.0) {
+        inSphere = -inSphere;
+    }
+    return inSphere;
+}
+
+// Sky color
+vec3 getSkyColor(vec3 direction) {
+    float t = 0.5 * (direction.y + 1.0);
+    vec3 skyColor = mix(scene.skyColorHorizon, scene.skyColorZenith, t);
+    
+    // Sun
+    float sunDot = max(dot(direction, normalize(scene.sunDirection)), 0.0);
+    vec3 sunColor = vec3(1.0, 0.9, 0.7) * pow(sunDot, 128.0) * scene.sunIntensity;
+    
+    return skyColor + sunColor;
+}
+
+// Ray-sphere intersection
+float intersectSphere(Ray ray, Sphere sphere) {
+    vec3 oc = ray.origin - sphere.center;
+    float a = dot(ray.direction, ray.direction);
+    float b = 2.0 * dot(oc, ray.direction);
+    float c = dot(oc, oc) - sphere.radius * sphere.radius;
+    float discriminant = b * b - 4.0 * a * c;
+    
+    if (discriminant < 0.0) {
+        return -1.0;
+    }
+    
+    float t = (-b - sqrt(discriminant)) / (2.0 * a);
+    if (t < 0.001) {
+        t = (-b + sqrt(discriminant)) / (2.0 * a);
+    }
+    return t;
+}
+
+// Ray-plane intersection
+float intersectPlane(Ray ray, Plane plane) {
+    float denom = dot(plane.normal, ray.direction);
+    if (abs(denom) < 0.0001) {
+        return -1.0;
+    }
+    if (denom > 0.0) {
+        return -1.0;
+    }
+    float t = -(dot(ray.origin, plane.normal) + plane.distance) / denom;
+    return t;
+}
+
+// Scene intersection
+HitInfo traceScene(Ray ray) {
+    HitInfo hit;
+    hit.hit = false;
+    hit.t = 1e30;
+    
+    // Intersect spheres
+    for (int i = 0; i < scene.numSpheres; i++) {
+        float t = intersectSphere(ray, scene.spheres[i]);
+        if (t > 0.001 && t < hit.t) {
+            hit.hit = true;
+            hit.t = t;
+            hit.position = ray.origin + ray.direction * t;
+            hit.normal = normalize(hit.position - scene.spheres[i].center);
+            hit.albedo = scene.spheres[i].albedo;
+            hit.metallic = scene.spheres[i].metallic;
+            hit.roughness = scene.spheres[i].roughness;
+            hit.emission = scene.spheres[i].emission;
+        }
+    }
+    
+    // Intersect planes
+    for (int i = 0; i < scene.numPlanes; i++) {
+        float t = intersectPlane(ray, scene.planes[i]);
+        if (t > 0.001 && t < hit.t) {
+            hit.hit = true;
+            hit.t = t;
+            hit.position = ray.origin + ray.direction * t;
+            hit.normal = scene.planes[i].normal;
+            hit.albedo = scene.planes[i].albedo;
+            hit.metallic = scene.planes[i].metallic;
+            hit.roughness = 0.8;
+            hit.emission = vec3(0.0);
+            
+            // Checkerboard pattern for ground
+            if (i == 0) {
+                vec2 uv = hit.position.xz * 0.5;
+                float checker = mod(floor(uv.x) + floor(uv.y), 2.0);
+                hit.albedo = mix(vec3(0.1), vec3(0.9), checker);
+            }
+        }
+    }
+    
+    return hit;
+}
+
+// Fresnel-Schlick approximation
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+}
+
+// Path tracing
+vec3 tracePath(Ray ray) {
+    vec3 throughput = vec3(1.0);
+    vec3 radiance = vec3(0.0);
+    
+    for (int bounce = 0; bounce < scene.maxBounces; bounce++) {
+        HitInfo hit = traceScene(ray);
+        
+        if (!hit.hit) {
+            radiance += throughput * getSkyColor(ray.direction);
+            break;
+        }
+        
+        // Add emission
+        radiance += throughput * hit.emission;
+        
+        // Calculate reflection
+        vec3 F0 = mix(vec3(0.04), hit.albedo, hit.metallic);
+        vec3 viewDir = -ray.direction;
+        float cosTheta = max(dot(hit.normal, viewDir), 0.0);
+        vec3 fresnel = fresnelSchlick(cosTheta, F0);
+        
+        // Determine ray type based on material
+        float specularChance = (fresnel.x + fresnel.y + fresnel.z) / 3.0;
+        
+        if (randomFloat() < specularChance) {
+            // Specular reflection
+            vec3 reflected = reflect(ray.direction, hit.normal);
+            vec3 roughnessOffset = randomInUnitSphere() * hit.roughness;
+            ray.direction = normalize(reflected + roughnessOffset);
+            
+            if (dot(ray.direction, hit.normal) < 0.0) {
+                ray.direction = reflect(ray.direction, hit.normal);
+            }
+            
+            throughput *= fresnel / specularChance;
+        } else {
+            // Diffuse reflection
+            ray.direction = normalize(hit.normal + randomInUnitSphere());
+            throughput *= hit.albedo * (1.0 - hit.metallic) / (1.0 - specularChance);
+        }
+        
+        ray.origin = hit.position + hit.normal * 0.001;
+        
+        // Russian roulette
+        if (bounce > 2) {
+            float p = max(throughput.x, max(throughput.y, throughput.z));
+            if (randomFloat() > p) {
+                break;
+            }
+            throughput /= p;
+        }
+    }
+    
+    return radiance;
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 imageSize = imageSize(outputImage);
+    
+    if (pixelCoord.x >= imageSize.x || pixelCoord.y >= imageSize.y) {
+        return;
+    }
+    
+    // Initialize RNG
+    rngState = uint(pixelCoord.x + pixelCoord.y * imageSize.x) + uint(camera.time * 1000.0);
+    
+    vec3 color = vec3(0.0);
+    
+    for (int s = 0; s < scene.samplesPerPixel; s++) {
+        // Jittered UV for anti-aliasing
+        vec2 uv = (vec2(pixelCoord) + vec2(randomFloat(), randomFloat())) / vec2(imageSize);
+        uv = uv * 2.0 - 1.0;
+        uv.y = -uv.y; // Flip Y
+        
+        // Generate ray from camera
+        vec4 target = camera.projInverse * vec4(uv, 1.0, 1.0);
+        target.xyz /= target.w;
+        vec3 rayDirView = normalize(target.xyz);
+        vec3 rayDir = normalize((camera.viewInverse * vec4(rayDirView, 0.0)).xyz);
+        
+        Ray ray;
+        ray.origin = camera.cameraPos;
+        ray.direction = rayDir;
+        
+        color += tracePath(ray);
+    }
+    
+    color /= float(scene.samplesPerPixel);
+    
+    // Tone mapping (ACES)
+    color = color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14);
+    
+    // Gamma correction
+    color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+    
+    // Temporal accumulation (simple blend with previous frame)
+    vec4 prevColor = imageLoad(outputImage, pixelCoord);
+    float blend = 0.1; // Blend factor for accumulation
+    color = mix(prevColor.rgb, color, blend);
+    
+    imageStore(outputImage, pixelCoord, vec4(color, 1.0));
+}

@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_WCSPH
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    Particle p = particlesIn[i];
+    p.DeltaLocation = vec4(0.0);
+    p.TmpVelocity.xyz = p.Velocity.xyz;
+    p.TmpVelocity.w = 0.0;
+    particlesOut[i] = p;
+
+    wcsphExternalForce[i] = vec4(0.0);
+    wcsphPressure[i] = 0.0;
+}

@@ -1,0 +1,59 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, std430) readonly buffer DensityInBuffer {
+    uint density[];
+} inDensity;
+
+layout(binding = 1, std430) buffer DensityOutBuffer {
+    uint density[];
+} outDensity;
+
+layout(push_constant) uniform PushConstants {
+    uvec4 params; // x=res
+} pc;
+
+uint flatten(uvec3 p, uint res) {
+    return p.x + p.y * res + p.z * res * res;
+}
+
+void main() {
+    uint res = pc.params.x;
+    if (res < 2u) return;
+
+    uvec3 p = uvec3(gl_GlobalInvocationID.xyz);
+    if (p.x >= res || p.y >= res || p.z >= res) return;
+
+    if (p.x == 0u || p.y == 0u || p.z == 0u || p.x + 1u >= res || p.y + 1u >= res || p.z + 1u >= res) {
+        outDensity.density[flatten(p, res)] = 0u;
+        return;
+    }
+
+    int ir = int(res);
+    ivec3 ip = ivec3(p);
+
+    float sum = 0.0;
+    float wsum = 0.0;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                float wx = (dx == 0) ? 2.0 : 1.0;
+                float wy = (dy == 0) ? 2.0 : 1.0;
+                float wz = (dz == 0) ? 2.0 : 1.0;
+                float w = wx * wy * wz;
+
+                ivec3 q = ip + ivec3(dx, dy, dz);
+                if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, ivec3(ir)))) {
+                    sum += w * float(inDensity.density[flatten(uvec3(q), res)]);
+                }
+                wsum += w;
+            }
+        }
+    }
+
+    float v = sum / max(1e-6, wsum);
+    uint outv = uint(max(0.0, v) + 0.5);
+
+    outDensity.density[flatten(p, res)] = outv;
+}

@@ -1,0 +1,62 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 1, r32f) uniform readonly image2D thicknessImg;
+
+layout(std430, binding = 2) buffer RoiBuffer {
+    uint minX;
+    uint minY;
+    uint maxX;
+    uint maxY;
+    uint valid;
+    uint pad0;
+} roi;
+
+shared uint sMinX;
+shared uint sMinY;
+shared uint sMaxX;
+shared uint sMaxY;
+shared uint sValid;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0) {
+        sMinX = 0xFFFFFFFFu;
+        sMinY = 0xFFFFFFFFu;
+        sMaxX = 0u;
+        sMaxY = 0u;
+        sValid = 0u;
+    }
+    barrier();
+
+    const int step = 2;
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy) * step;
+    ivec2 size = imageSize(thicknessImg);
+    bool inBounds = (coord.x < size.x) && (coord.y < size.y);
+
+    if (inBounds) {
+        for (int oy = 0; oy < step; ++oy) {
+            for (int ox = 0; ox < step; ++ox) {
+                ivec2 c = coord + ivec2(ox, oy);
+                if (c.x >= size.x || c.y >= size.y) continue;
+                float t = imageLoad(thicknessImg, c).r;
+                if (t <= 1e-6) continue;
+                atomicMin(sMinX, uint(c.x));
+                atomicMin(sMinY, uint(c.y));
+                atomicMax(sMaxX, uint(c.x));
+                atomicMax(sMaxY, uint(c.y));
+                atomicOr(sValid, 1u);
+            }
+        }
+    }
+
+    barrier();
+
+    if (gl_LocalInvocationIndex == 0 && sValid != 0u) {
+        atomicMin(roi.minX, sMinX);
+        atomicMin(roi.minY, sMinY);
+        atomicMax(roi.maxX, sMaxX);
+        atomicMax(roi.maxY, sMaxY);
+        atomicExchange(roi.valid, 1u);
+    }
+}

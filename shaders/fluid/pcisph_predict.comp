@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pcisph_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    if (i >= numFluidParticles) {
+        pcisphPredictedVelocity[i] = vec4(0.0);
+        pcisphPredictedPosition[i] = vec4(particlesOut[i].Location.xyz, 0.0);
+        return;
+    }
+
+    vec3 x = particlesOut[i].Location.xyz;
+    vec3 v = particlesOut[i].Velocity.xyz;
+
+    vec3 a = gravity + pcisphPressureAccel[i].xyz;
+
+    vec3 predV = v + dt * a;
+    vec3 predX = x + dt * predV;
+
+    float particleRadius = sphRadius * 0.25;
+    vec3 bmin = vec3(boxClampX.x, boxClampY.x, boxClampZ.x);
+    vec3 bmax = vec3(boxClampX.y, boxClampY.y, boxClampZ.y);
+
+    vec3 minPos = vec3(bmin.x + particleRadius, bmin.y + particleRadius, bmin.z + particleRadius);
+    vec3 maxPos = vec3(bmax.x - particleRadius, bmax.y - particleRadius, bmax.z - particleRadius);
+
+    vec3 predXc = clamp(predX, minPos, maxPos);
+    predXc = applyInnerBoundsClamp(predXc, particleRadius);
+
+    float eps = 1e-6;
+    if (predXc.x <= minPos.x + eps && predV.x < 0.0) predV.x = 0.0;
+    if (predXc.x >= maxPos.x - eps && predV.x > 0.0) predV.x = 0.0;
+    if (predXc.y <= minPos.y + eps && predV.y < 0.0) predV.y = 0.0;
+    if (predXc.y >= maxPos.y - eps && predV.y > 0.0) predV.y = 0.0;
+    if (predXc.z <= minPos.z + eps && predV.z < 0.0) predV.z = 0.0;
+    if (predXc.z >= maxPos.z - eps && predV.z > 0.0) predV.z = 0.0;
+
+    predX = predXc;
+
+    pcisphPredictedVelocity[i] = vec4(predV, 0.0);
+    pcisphPredictedPosition[i] = vec4(predX, 0.0);
+}

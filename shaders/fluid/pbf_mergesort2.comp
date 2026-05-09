@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint globalIndex = gl_GlobalInvocationID.x;
+    int layerNum = push_constant.layer_num;
+
+    for (int i = 0; i < 8; ++i) {
+        uint trueIndex = (globalIndex + 1u) * uint(layerNum) - 1u;
+        if (trueIndex < gridCount) {
+            neighborCount[trueIndex] += neighborCount[trueIndex - uint(layerNum) / 2u];
+        }
+        memoryBarrier();
+        barrier();
+        layerNum *= 2;
+    }
+}

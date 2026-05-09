@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_atomic_float : require
+#include "fluid/mpm_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(particleCount)) return;
+
+    Particle p = particlesIn[i];
+    vec3 x_mpm = world_to_mpm(p.Location.xyz);
+    vec3 v_mpm = world_vel_to_mpm(p.Velocity.xyz);
+
+    ivec3 base = ivec3(floor(x_mpm * INV_DX)) - ivec3(1);
+    base = max(base, ivec3(0));
+    base = min(base, GRID_RESOLUTION - ivec3(4));
+
+    for (int gx = 0; gx < 4; ++gx) {
+        for (int gy = 0; gy < 4; ++gy) {
+            for (int gz = 0; gz < 4; ++gz) {
+                ivec3 cell_index_3d = base + ivec3(gx, gy, gz);
+                vec3 xi = vec3(cell_index_3d) * DX;
+                float weight = wip(x_mpm, xi, INV_DX);
+                if (weight <= 1e-25) {
+                    continue;
+                }
+
+                int cell_index_1d = index_3d_to_1d(cell_index_3d);
+
+                atomicAdd(grid[cell_index_1d].vel_mass.w, weight);
+                atomicAdd(grid[cell_index_1d].vel_mass.x, weight * v_mpm.x);
+                atomicAdd(grid[cell_index_1d].vel_mass.y, weight * v_mpm.y);
+                atomicAdd(grid[cell_index_1d].vel_mass.z, weight * v_mpm.z);
+            }
+        }
+    }
+}

@@ -1,0 +1,185 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_SDF_COLLIDERS
+#define ENABLE_TRIANGLE_COLLIDERS
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    float vMax = 25.0;
+    float particleRadius = sphRadius * 0.25;
+    vec3 minPos = vec3(boxClampX.x + particleRadius, boxClampY.x + particleRadius, boxClampZ.x + particleRadius);
+    vec3 maxPos = vec3(boxClampX.y - particleRadius, boxClampY.y - particleRadius, boxClampZ.y - particleRadius);
+
+    vec3 pRaw = particlesIn[i].Location.xyz;
+    if (pRaw.y < -1e8) {
+        particlesOut[i].Velocity.xyz = vec3(0.0);
+        return;
+    }
+    vec3 pIn = clamp(pRaw, minPos, maxPos);
+    pIn = applyInnerBoundsClamp(pIn, particleRadius);
+    vec3 delta = particlesOut[i].Location.xyz - pIn;
+    vec3 v = delta / max(dt, 1e-6);
+
+    vec3 snapDelta = pIn - pRaw;
+    float snap2 = dot(snapDelta, snapDelta);
+    float snapThresh = 0.25 * particleRadius;
+    if (snap2 > snapThresh * snapThresh) {
+        v *= 0.25;
+        vMax = min(vMax, 10.0);
+    }
+
+    float rhoRatio = particlesOut[i].Velocity.w / max(restDensity, 1e-6);
+    if (rhoRatio > 1.25) {
+        float t = clamp((rhoRatio - 1.25) / 1.5, 0.0, 1.0);
+        v *= mix(1.0, 0.2, t);
+        vMax = mix(vMax, 12.0, t);
+    }
+
+    float v2 = dot(v, v);
+    if (v2 > vMax * vMax) {
+        v *= vMax * inversesqrt(max(v2, 1e-12));
+    }
+
+    vec3 p = particlesOut[i].Location.xyz;
+
+    float eps = 1e-4;
+    if (p.x <= minPos.x + eps && v.x < 0.0) v.x = 0.0;
+    if (p.x >= maxPos.x - eps && v.x > 0.0) v.x = 0.0;
+    if (p.y <= minPos.y + eps && v.y < 0.0) v.y = 0.0;
+    if (p.y >= maxPos.y - eps && v.y > 0.0) v.y = 0.0;
+    if (p.z <= minPos.z + eps && v.z < 0.0) v.z = 0.0;
+    if (p.z >= maxPos.z - eps && v.z > 0.0) v.z = 0.0;
+
+    uint innerType = innerBoundsParams.x;
+    float innerR = innerBoundsCenterRadius.w;
+    if (innerType != 0u && innerR > 0.0) {
+        vec3 c = innerBoundsCenterRadius.xyz;
+        float maxR = max(0.0, innerR - particleRadius);
+        if (maxR > 0.0) {
+            vec3 d = p - c;
+            float innerEps = 2e-4;
+            if (innerType == 1u) {
+                float l2 = dot(d, d);
+                float maxR2 = maxR * maxR;
+                if (l2 >= maxR2 - innerEps && l2 > 1e-12) {
+                    vec3 n = d * inversesqrt(l2);
+                    float vn = dot(v, n);
+                    if (vn > 0.0) v -= n * vn;
+                }
+            } else if (innerType == 2u) {
+                uint axis = innerBoundsParams.y;
+                vec3 nAxis = (axis == 0u) ? vec3(1.0, 0.0, 0.0) : ((axis == 1u) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
+                vec3 radial = d - nAxis * dot(d, nAxis);
+                float l2 = dot(radial, radial);
+                float maxR2 = maxR * maxR;
+                if (l2 >= maxR2 - innerEps && l2 > 1e-12) {
+                    vec3 n = radial * inversesqrt(l2);
+                    float vn = dot(v, n);
+                    if (vn > 0.0) v -= n * vn;
+                }
+            }
+        }
+    }
+
+#ifdef ENABLE_SDF_COLLIDERS
+    for (uint ci = 0u; ci < numSdfColliders; ++ci) {
+        SdfCollider c = sdfColliders[ci];
+        vec3 pW = p;
+        if (pW.x < c.worldMin.x || pW.y < c.worldMin.y || pW.z < c.worldMin.z) continue;
+        if (pW.x > c.worldMax.x || pW.y > c.worldMax.y || pW.z > c.worldMax.z) continue;
+
+        vec3 pL = (c.worldToLocal * vec4(pW, 1.0)).xyz;
+        vec3 localMin = c.gridMin.xyz;
+        vec3 localMax = localMin + vec3(c.resolution.xyz) * c.cellSize.xyz;
+        if (any(lessThan(pL, localMin)) || any(greaterThan(pL, localMax))) continue;
+
+        vec3 gradL = sdfSampleGrad(c, pL);
+        vec3 gradW = transpose(mat3(c.worldToLocal)) * gradL;
+        float gl = length(gradW);
+        vec3 n = (gl > 1e-6) ? (gradW / gl) : sdfSafeNormalize(gradW, uint(i) * 1664525u + ci * 1013904223u);
+
+        float sdf = sdfSampleTrilinear(c, pL);
+        float distW = sdf / max(gl, 1e-6);
+
+        float penetration = max(0.0, particleRadius - distW);
+        if (penetration > 0.0) {
+            float vn = dot(v, n);
+            vec3 vt = v - vn * n;
+
+            float ratio = clamp(penetration / max(particleRadius, 1e-6), 0.0, 1.0);
+            float normalDamping = 0.4 + 0.4 * ratio;
+            float tangentialFriction = 0.1 + 0.1 * ratio;
+
+            if (vn < 0.0) {
+                vn *= (1.0 - normalDamping);
+            }
+            vt *= (1.0 - tangentialFriction);
+            v = vn * n + vt;
+        }
+    }
+#endif
+
+#ifdef ENABLE_TRIANGLE_COLLIDERS
+    if (triangleColliderFlags.x != 0u) {
+        uint numColliders = triangleColliderFlags.y;
+        float thickness = max(0.0, triangleColliderParams.x);
+        float targetDist = particleRadius + thickness;
+        float targetDist2 = targetDist * targetDist;
+
+        for (uint ci = 0u; ci < numColliders; ++ci) {
+            TriangleCollider c = triangleColliders[ci];
+            vec3 pW = p;
+            if (pW.x < c.worldMin.x - targetDist || pW.y < c.worldMin.y - targetDist || pW.z < c.worldMin.z - targetDist) continue;
+            if (pW.x > c.worldMax.x + targetDist || pW.y > c.worldMax.y + targetDist || pW.z > c.worldMax.z + targetDist) continue;
+
+            uint base = c.misc.x;
+            uint count = c.misc.y;
+            for (uint ti = 0u; ti < count; ++ti) {
+                Triangle t = triangles[base + ti];
+                vec3 a = t.a.xyz;
+                vec3 b = t.b.xyz;
+                vec3 c0 = t.c.xyz;
+
+                vec3 cp = closestPointOnTriangle(pW, a, b, c0);
+                vec3 diff = pW - cp;
+                float d2 = dot(diff, diff);
+                if (d2 < targetDist2) {
+                    float d = sqrt(max(d2, 1e-12));
+                    vec3 n;
+                    if (d2 > 1e-12) {
+                        n = diff / d;
+                    } else {
+                        vec3 nn = triangleNormal(a, b, c0);
+                        float nl2 = dot(nn, nn);
+                        nn = (nl2 > 1e-12) ? (nn * inversesqrt(nl2)) : vec3(0.0, 1.0, 0.0);
+                        n = (dot(v, nn) > 0.0) ? -nn : nn;
+                    }
+
+                    float penetration = max(0.0, targetDist - d);
+                    if (penetration > 0.0) {
+                        float vn = dot(v, n);
+                        vec3 vt = v - vn * n;
+
+                        float ratio = clamp(penetration / max(targetDist, 1e-6), 0.0, 1.0);
+                        float normalDamping = 0.4 + 0.4 * ratio;
+                        float tangentialFriction = 0.1 + 0.1 * ratio;
+
+                        if (vn < 0.0) {
+                            vn *= (1.0 - normalDamping);
+                        }
+                        vt *= (1.0 - tangentialFriction);
+                        v = vn * n + vt;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    particlesOut[i].Velocity.xyz = v;
+}

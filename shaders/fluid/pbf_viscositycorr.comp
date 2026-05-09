@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    if (particlesOut[i].TmpVelocity.w > 0.5) return;
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    if (pos.y < -1e8) return;
+    vec3 v0 = particlesOut[i].Velocity.xyz;
+
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 cellIdxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float h = sphRadius;
+    float hSq = h * h;
+
+    vec3 corr = vec3(0.0);
+    const float XSPH_C = 0.04;
+
+    uint accepted = 0u;
+    uint limit = max(1u, maxNgbrs);
+
+    for (int dz = -1; dz <= 1 && accepted < limit; ++dz) {
+        for (int dy = -1; dy <= 1 && accepted < limit; ++dy) {
+            for (int dx = -1; dx <= 1 && accepted < limit; ++dx) {
+                vec3 nCellF = cellIdxF + vec3(float(dx), float(dy), float(dz));
+                if (nCellF.x < 0.0 || nCellF.y < 0.0 || nCellF.z < 0.0) continue;
+                uint cell = FlatCell(nCellF);
+                if (cell >= gridCount) continue;
+
+                uint start = safeCellStart(cell);
+                uint end = safeCellEnd(cell);
+
+                for (uint k = start; k < end; ++k) {
+                    if (accepted >= limit) break;
+                    uint j = sortedParticleIndices[k];
+                    if (j >= numParticles) continue;
+                    if (j == i) continue;
+                    if (particlesOut[j].TmpVelocity.w > 0.5) continue;
+
+                    vec3 r = pos - particlesOut[j].Location.xyz;
+                    float rSq = dot(r, r);
+                    if (rSq >= hSq) continue;
+
+                    ++accepted;
+
+                    vec3 vj = particlesOut[j].TmpVelocity.xyz;
+                    float w = W_Poly6(r, h) / restDensity;
+                    corr += (vj - v0) * w;
+                }
+            }
+        }
+    }
+
+    particlesOut[i].Velocity.xyz += XSPH_C * corr;
+}

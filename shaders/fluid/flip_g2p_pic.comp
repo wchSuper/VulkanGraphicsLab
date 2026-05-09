@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/flip_grid_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= ubo.numParticles) return;
+
+    vec3 p = particlesIn[i].Location.xyz;
+    vec3 vPic = sampleGridVelocity(p);
+    vec3 vPrev = sampleGridVelocityPrev(p);
+    vec3 vFlip = particlesIn[i].Velocity.xyz + (vPic - vPrev);
+
+    float flipRatioInternal = 0.95;
+    float alphaPic = 1.0 - flipRatioInternal;
+    float flipRatioBoundary = 1.0 - min(1.0, 2.0 * alphaPic);
+
+    vec3 g = (p - grid.gridMin.xyz) / max(grid.cellSize.xyz, vec3(1e-8)) - vec3(0.5);
+    ivec3 cell = ivec3(floor(g));
+    cell = clamp(cell, ivec3(0), ivec3(grid.resolution.xyz) - ivec3(1));
+    bool onBoundary = (cell.x == 0) || (cell.x == int(grid.resolution.x) - 1) ||
+                      (cell.y == 0) || (cell.y == int(grid.resolution.y) - 1) ||
+                      (cell.z == 0) || (cell.z == int(grid.resolution.z) - 1);
+
+    float flipRatio = onBoundary ? flipRatioBoundary : flipRatioInternal;
+    vec3 v = mix(vPic, vFlip, flipRatio);
+
+    particlesOut[i].Location = particlesIn[i].Location;
+    particlesOut[i].Velocity = vec4(v, 0.0);
+    particlesOut[i].DeltaLocation = vec4(0.0);
+    particlesOut[i].TmpVelocity = vec4(0.0);
+}

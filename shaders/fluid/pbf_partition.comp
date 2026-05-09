@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numParticles) return;
+
+    vec3 pos = particlesOut[i].Location.xyz;
+    vec3 boundary = vec3(boxClampX.x, boxClampY.x, boxClampZ.x) + vec3(GRID_BOUNDARY_MIN);
+    vec3 idxF = (pos - boundary) / GRID_CELL_SIZE;
+
+    float gridCount1DF = float(uint(spaceSize / GRID_CELL_SIZE) + 8u);
+    if (idxF.x < 0.0 || idxF.y < 0.0 || idxF.z < 0.0 || idxF.x >= gridCount1DF || idxF.y >= gridCount1DF || idxF.z >= gridCount1DF) {
+        cellInfo[i] = 0xFFFFFFFFu;
+        particleInCell[i] = 0u;
+        return;
+    }
+
+    uint gridIdx = FlatCell(idxF);
+    if (gridIdx >= gridCount) {
+        cellInfo[i] = 0xFFFFFFFFu;
+        particleInCell[i] = 0u;
+        return;
+    }
+
+    cellInfo[i] = gridIdx;
+    particleInCell[i] = atomicAdd(neighborCount[gridIdx], 1u);
+    atomicAdd(neighborCpyCount[gridIdx], 1u);
+}

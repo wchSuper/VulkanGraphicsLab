@@ -1,0 +1,498 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT topLevelAS;
+layout(set = 0, binding = 1, rgba32f) uniform image2D outputImage;
+
+struct SceneInstanceGpu {
+    uint64_t vertexAddress;
+    uint64_t indexAddress;
+    vec4 baseColorRoughness;
+    vec4 emissionMetallic;
+    vec4 glassParams;
+    vec4 attenuationColorDistance;
+};
+
+layout(set = 0, binding = 2, scalar) readonly buffer SceneInstances {
+    SceneInstanceGpu instances[];
+} sceneInstances;
+
+layout(push_constant) uniform PushConstants {
+    mat4 viewInverse;
+    mat4 projInverse;
+    vec4 lightPosition;
+    vec4 lightColor;
+    uint frameCount;
+    uint maxBounces;
+    uint samplesPerPixel;
+    uint padding;
+} pc;
+
+struct HitPayload {
+    vec3 position;
+    float t;
+    vec3 normal;
+    float roughness;
+    vec3 baseColor;
+    float metallic;
+    vec3 emission;
+    uint hit;
+    float ior;
+    float transmission;
+    float thickness;
+    float refractionStrength;
+    vec3 attenuationColor;
+    float attenuationDistance;
+};
+
+layout(location = 0) rayPayloadEXT HitPayload payload;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float EPSILON = 0.001;
+const float INV_UINT_SCALE = 1.0 / 4294967296.0;
+const uint HALTON_BASE_COUNT = 16u;
+const uint HALTON_BASES[16] = uint[](2u, 3u, 5u, 7u, 11u, 13u, 17u, 19u, 23u, 29u, 31u, 37u, 41u, 43u, 47u, 53u);
+
+uint ldsSampleIndex;
+uint ldsDimension;
+uint ldsPixelHash;
+vec2 ldsPixelShift;
+
+uint pcgHash(uint inputVal) {
+    uint state = inputVal * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float hashToUnitFloat(uint value) {
+    return float(pcgHash(value)) * INV_UINT_SCALE;
+}
+
+float halton(uint index, uint base) {
+    float result = 0.0;
+    float invBase = 1.0 / float(base);
+    float weight = invBase;
+    uint value = index;
+
+    while (value > 0u) {
+        uint digit = value % base;
+        result += float(digit) * weight;
+        value /= base;
+        weight *= invBase;
+    }
+
+    return result;
+}
+
+void initLowDiscrepancySampler(ivec2 pixelCoord, uint sampleIndex, ivec2 dims) {
+    uint pixelIndex = uint(pixelCoord.x) + uint(pixelCoord.y) * uint(max(dims.x, 1));
+    ldsSampleIndex = sampleIndex + 1u;
+    ldsDimension = 0u;
+    ldsPixelHash = pcgHash(pixelIndex ^ 0x9E3779B9u);
+    ldsPixelShift = vec2(
+        hashToUnitFloat(ldsPixelHash ^ 0xA511E9B3u),
+        hashToUnitFloat(ldsPixelHash ^ 0x63D83595u));
+}
+
+float randomFloat() {
+    uint dimension = ldsDimension++;
+    uint base = HALTON_BASES[dimension % HALTON_BASE_COUNT];
+    uint cycle = dimension / HALTON_BASE_COUNT;
+    float value = halton(ldsSampleIndex + cycle * 409u, base);
+    float scramble = hashToUnitFloat(ldsPixelHash ^ ((dimension + 1u) * 0x9E3779B9u));
+    return fract(value + scramble);
+}
+
+vec2 randomVec2() {
+    return fract(vec2(randomFloat(), randomFloat()) + ldsPixelShift);
+}
+
+vec3 randomUnitVector() {
+    vec2 xi = randomVec2();
+    float z = xi.x * 2.0 - 1.0;
+    float a = xi.y * 6.28318530718;
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    return vec3(r * cos(a), r * sin(a), z);
+}
+
+mat3 orthonormalBasis(vec3 n) {
+    vec3 t = normalize(abs(n.z) < 0.999 ? cross(n, vec3(0.0, 0.0, 1.0)) : cross(n, vec3(0.0, 1.0, 0.0)));
+    vec3 b = cross(t, n);
+    return mat3(t, b, n);
+}
+
+vec3 cosineSampleHemisphere(vec3 n) {
+    vec2 xi = randomVec2();
+    float r1 = xi.x;
+    float r2 = xi.y;
+    float r = sqrt(r1);
+    float phi = 6.28318530718 * r2;
+    vec3 local = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - r1)));
+    return normalize(orthonormalBasis(n) * local);
+}
+
+float powerHeuristic(float a, float b) {
+    float a2 = a * a;
+    float b2 = b * b;
+    return a2 / max(a2 + b2, 1e-6);
+}
+
+float fresnelSchlick(float cosTheta, float f0) {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnelSchlickVec(float cosTheta, vec3 f0) {
+    return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+float ggxDistribution(float nDotH, float alpha) {
+    float a2 = alpha * alpha;
+    float denom = nDotH * nDotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float ggxSmithG1(float nDotX, float alpha) {
+    float a2 = alpha * alpha;
+    float denom = nDotX + sqrt(max(a2 + (1.0 - a2) * nDotX * nDotX, 1e-6));
+    return (2.0 * nDotX) / max(denom, 1e-6);
+}
+
+float ggxSmithMaskingShadowing(float nDotV, float nDotL, float alpha) {
+    return ggxSmithG1(nDotV, alpha) * ggxSmithG1(nDotL, alpha);
+}
+
+vec3 sampleGGXHalfVector(vec3 n, float alpha, vec2 xi) {
+    float a2 = alpha * alpha;
+    float phi = 6.28318530718 * xi.x;
+    float cosTheta = sqrt(max((1.0 - xi.y) / max(1.0 + (a2 - 1.0) * xi.y, 1e-6), 0.0));
+    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+    vec3 localHalf = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+    return normalize(orthonormalBasis(n) * localHalf);
+}
+
+bool buildGGXReflectionSample(vec3 normal,
+                              vec3 viewDir,
+                              vec3 halfVector,
+                              float alpha,
+                              out vec3 lightDir,
+                              out float pdf) {
+    float vDotH = max(dot(viewDir, halfVector), 0.0);
+    if (vDotH <= 0.0) {
+        pdf = 0.0;
+        lightDir = vec3(0.0);
+        return false;
+    }
+
+    lightDir = reflect(-viewDir, halfVector);
+    float nDotL = max(dot(normal, lightDir), 0.0);
+    float nDotH = max(dot(normal, halfVector), 0.0);
+    if (nDotL <= 0.0 || nDotH <= 0.0) {
+        pdf = 0.0;
+        return false;
+    }
+
+    float d = ggxDistribution(nDotH, alpha);
+    pdf = max(d * nDotH / max(4.0 * vDotH, 1e-6), 1e-6);
+    return true;
+}
+
+bool sampleGGXReflectionDirection(vec3 normal,
+                                  vec3 viewDir,
+                                  float alpha,
+                                  out vec3 halfVector,
+                                  out vec3 lightDir,
+                                  out float pdf) {
+    halfVector = sampleGGXHalfVector(normal, alpha, randomVec2());
+    return buildGGXReflectionSample(normal, viewDir, halfVector, alpha, lightDir, pdf);
+}
+
+vec3 evalGGXReflectionWeight(vec3 normal,
+                             vec3 viewDir,
+                             vec3 lightDir,
+                             vec3 halfVector,
+                             vec3 f0,
+                             float alpha,
+                             float pdf) {
+    float nDotV = max(dot(normal, viewDir), 0.0);
+    float nDotL = max(dot(normal, lightDir), 0.0);
+    float nDotH = max(dot(normal, halfVector), 0.0);
+    float vDotH = max(dot(viewDir, halfVector), 0.0);
+    if (nDotV <= 0.0 || nDotL <= 0.0 || nDotH <= 0.0 || vDotH <= 0.0 || pdf <= 0.0) {
+        return vec3(0.0);
+    }
+
+    float d = ggxDistribution(nDotH, alpha);
+    float g = ggxSmithMaskingShadowing(nDotV, nDotL, alpha);
+    vec3 f = fresnelSchlickVec(vDotH, f0);
+    vec3 brdf = (d * g * f) / max(4.0 * nDotV * nDotL, 1e-6);
+    return brdf * nDotL / pdf;
+}
+
+vec3 beerLambertAttenuation(vec3 attenuationColor, float attenuationDistance, float thickness) {
+    if (attenuationDistance <= EPSILON || thickness <= 0.0) {
+        return vec3(1.0);
+    }
+
+    vec3 safeColor = clamp(attenuationColor, vec3(1e-3), vec3(1.0));
+    vec3 sigmaA = -log(safeColor) / max(attenuationDistance, EPSILON);
+    return exp(-sigmaA * thickness);
+}
+
+vec3 getAreaLightCenter() {
+    return pc.lightPosition.xyz;
+}
+
+vec3 getAreaLightU() {
+    return vec3(0.6, 0.0, 0.0);
+}
+
+vec3 getAreaLightV() {
+    return vec3(0.0, 0.0, 0.6);
+}
+
+vec3 getAreaLightNormal() {
+    return vec3(0.0, -1.0, 0.0);
+}
+
+float getAreaLightArea() {
+    return length(cross(getAreaLightU() * 2.0, getAreaLightV() * 2.0));
+}
+
+bool isAreaLight(vec3 emission) {
+    return max(max(emission.x, emission.y), emission.z) > 0.0;
+}
+
+bool isAreaLightSurface(vec3 emission, vec3 normal) {
+    return isAreaLight(emission) && dot(normalize(normal), getAreaLightNormal()) > 0.999;
+}
+
+float areaLightPdf(vec3 surfacePos, vec3 lightPoint) {
+    vec3 toLight = lightPoint - surfacePos;
+    float dist2 = dot(toLight, toLight);
+    float dist = sqrt(max(dist2, 1e-6));
+    vec3 wi = toLight / dist;
+    float cosLight = max(dot(getAreaLightNormal(), -wi), 0.0);
+    if (cosLight <= 0.0) {
+        return 0.0;
+    }
+    return dist2 / max(cosLight * getAreaLightArea(), 1e-6);
+}
+
+void traceScene(vec3 origin, vec3 direction, float tMin, float tMax) {
+    payload.hit = 0u;
+    payload.t = tMax;
+    payload.position = vec3(0.0);
+    payload.normal = vec3(0.0);
+    payload.baseColor = vec3(0.0);
+    payload.roughness = 1.0;
+    payload.metallic = 0.0;
+    payload.emission = vec3(0.0);
+    payload.ior = 1.0;
+    payload.transmission = 0.0;
+    payload.thickness = 0.0;
+    payload.refractionStrength = 0.0;
+    payload.attenuationColor = vec3(1.0);
+    payload.attenuationDistance = 0.0;
+    traceRayEXT(topLevelAS, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, origin, tMin, direction, tMax, 0);
+}
+
+bool traceShadow(vec3 origin, vec3 direction, float tMax) {
+    traceScene(origin, direction, EPSILON, max(EPSILON, tMax));
+    return payload.hit != 0u;
+}
+
+vec3 sampleDirectLight(vec3 surfacePos, vec3 normal, vec3 baseColor) {
+    const uint directLightSamples = 4u;
+    vec3 total = vec3(0.0);
+
+    for (uint sampleIdx = 0u; sampleIdx < directLightSamples; ++sampleIdx) {
+        vec2 xi = randomVec2();
+        vec3 lightPoint = getAreaLightCenter() + (xi.x * 2.0 - 1.0) * getAreaLightU() + (xi.y * 2.0 - 1.0) * getAreaLightV();
+        vec3 toLight = lightPoint - surfacePos;
+        float dist2 = dot(toLight, toLight);
+        float dist = sqrt(max(dist2, 1e-6));
+        vec3 wi = toLight / dist;
+        float cosSurface = max(dot(normal, wi), 0.0);
+        float cosLight = max(dot(getAreaLightNormal(), -wi), 0.0);
+        if (cosSurface <= 0.0 || cosLight <= 0.0) {
+            continue;
+        }
+
+        float pdfLight = dist2 / max(cosLight * getAreaLightArea(), 1e-6);
+        float pdfBsdf = cosSurface * INV_PI;
+        if (pdfLight <= 0.0) {
+            continue;
+        }
+
+        if (traceShadow(surfacePos + normal * EPSILON, wi, dist - 2.0 * EPSILON)) {
+            continue;
+        }
+
+        float weight = powerHeuristic(pdfLight, pdfBsdf);
+        vec3 f = baseColor * INV_PI;
+        total += pc.lightColor.rgb * f * cosSurface * weight / pdfLight;
+    }
+
+    return total / float(directLightSamples);
+}
+
+vec3 tracePath(vec3 rayOrigin, vec3 rayDirection) {
+    vec3 radiance = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    float lastBsdfPdf = 1.0;
+    bool lastSpecular = true;
+
+    for (uint bounce = 0u; bounce < max(1u, pc.maxBounces); ++bounce) {
+        traceScene(rayOrigin, rayDirection, EPSILON, 1e32);
+        if (payload.hit == 0u) {
+            break;
+        }
+
+        vec3 hitPos = payload.position;
+        vec3 outwardNormal = normalize(payload.normal);
+        bool frontFace = dot(outwardNormal, rayDirection) < 0.0;
+        vec3 normal = frontFace ? outwardNormal : -outwardNormal;
+
+        vec3 baseColor = max(payload.baseColor, vec3(0.0));
+        float roughness = clamp(payload.roughness, 0.02, 1.0);
+        float metallic = clamp(payload.metallic, 0.0, 1.0);
+        vec3 emission = max(payload.emission, vec3(0.0));
+        vec3 viewDir = -rayDirection;
+        float alpha = max(roughness * roughness, 0.001);
+        float ior = max(payload.ior, 1.0);
+        float transmission = clamp(payload.transmission, 0.0, 1.0);
+        float thickness = max(payload.thickness, 0.0);
+        float refractionStrength = clamp(payload.refractionStrength, 0.0, 1.0);
+        vec3 attenuationColor = max(payload.attenuationColor, vec3(0.0));
+        float attenuationDistance = max(payload.attenuationDistance, 0.0);
+
+        if (isAreaLightSurface(emission, normal)) {
+            float weight = 1.0;
+            if (!lastSpecular) {
+                float lightPdf = areaLightPdf(rayOrigin, hitPos);
+                weight = powerHeuristic(lastBsdfPdf, lightPdf);
+            }
+            radiance += throughput * emission * weight;
+            break;
+        }
+
+        if (transmission > 0.05 && ior > 1.0) {
+            vec3 halfVector = sampleGGXHalfVector(normal, alpha, randomVec2());
+            float eta = frontFace ? (1.0 / ior) : ior;
+            float vDotH = max(dot(viewDir, halfVector), 0.0);
+            float cosTheta = clamp(vDotH, 0.0, 1.0);
+            float f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+            float fresnel = fresnelSchlick(vDotH, f0);
+            float sin2ThetaT = eta * eta * max(0.0, 1.0 - cosTheta * cosTheta);
+            bool totalInternalReflection = sin2ThetaT > 1.0;
+
+            if (totalInternalReflection || randomFloat() < fresnel) {
+                vec3 reflectedDirection;
+                float reflectPdf;
+                if (!buildGGXReflectionSample(normal, viewDir, halfVector, alpha, reflectedDirection, reflectPdf)) {
+                    break;
+                }
+
+                float reflectSelectPdf = totalInternalReflection ? 1.0 : max(fresnel, 1e-3);
+                vec3 reflectWeight = evalGGXReflectionWeight(
+                    normal,
+                    viewDir,
+                    reflectedDirection,
+                    halfVector,
+                    vec3(totalInternalReflection ? 1.0 : fresnel),
+                    alpha,
+                    reflectPdf);
+                throughput *= reflectWeight / reflectSelectPdf;
+                rayOrigin = hitPos + normal * EPSILON;
+                rayDirection = reflectedDirection;
+            } else {
+                vec3 refracted = refract(rayDirection, halfVector, eta);
+                if (length(refracted) <= 1e-6) {
+                    break;
+                }
+
+                vec3 refractedDirection = normalize(refracted + randomUnitVector() * refractionStrength * 0.01);
+
+                vec3 transmittance = beerLambertAttenuation(attenuationColor, attenuationDistance, thickness);
+                throughput *= mix(vec3(1.0), transmittance, transmission);
+                throughput *= mix(vec3(1.0), clamp(baseColor, vec3(0.0), vec3(1.0)), 0.35 * transmission);
+                rayOrigin = hitPos - normal * EPSILON;
+                rayDirection = refractedDirection;
+            }
+
+            lastSpecular = true;
+            lastBsdfPdf = 1.0;
+            continue;
+        }
+
+        if (metallic < 0.95) {
+            radiance += throughput * sampleDirectLight(hitPos, normal, baseColor) * (1.0 - metallic);
+        }
+
+        vec3 nextDirection;
+        if (metallic > 0.5) {
+            vec3 halfVector;
+            if (!sampleGGXReflectionDirection(normal, viewDir, alpha, halfVector, nextDirection, lastBsdfPdf)) {
+                break;
+            }
+            vec3 f0 = mix(vec3(0.04), baseColor, metallic);
+            throughput *= evalGGXReflectionWeight(normal, viewDir, nextDirection, halfVector, f0, alpha, lastBsdfPdf);
+            lastSpecular = true;
+        } else {
+            nextDirection = cosineSampleHemisphere(normal);
+            float cosTheta = max(dot(normal, nextDirection), 0.0);
+            lastBsdfPdf = max(cosTheta * INV_PI, 1e-6);
+            throughput *= baseColor;
+            lastSpecular = false;
+        }
+
+        rayOrigin = hitPos + normal * EPSILON;
+        rayDirection = nextDirection;
+
+        if (bounce >= 2u) {
+            float continueProbability = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            if (randomFloat() > continueProbability) {
+                break;
+            }
+            throughput /= continueProbability;
+        }
+    }
+
+    return radiance;
+}
+
+void main() {
+    ivec2 pixelCoord = ivec2(gl_LaunchIDEXT.xy);
+    ivec2 dims = ivec2(gl_LaunchSizeEXT.xy);
+
+    vec3 color = vec3(0.0);
+    uint spp = max(1u, pc.samplesPerPixel);
+    vec3 cameraOrigin = pc.viewInverse[3].xyz;
+
+    for (uint sampleIdx = 0u; sampleIdx < spp; ++sampleIdx) {
+        uint progressiveSampleIndex = pc.frameCount * spp + sampleIdx;
+        initLowDiscrepancySampler(pixelCoord, progressiveSampleIndex, dims);
+        vec2 uv = (vec2(pixelCoord) + randomVec2()) / vec2(dims);
+        uv = uv * 2.0 - 1.0;
+        uv.y = -uv.y;
+
+        vec4 target = pc.projInverse * vec4(uv, 1.0, 1.0);
+        vec3 rayDirView = normalize(target.xyz / max(target.w, 1e-6));
+        vec3 rayDirection = normalize((pc.viewInverse * vec4(rayDirView, 0.0)).xyz);
+        color += tracePath(cameraOrigin, rayDirection);
+    }
+
+    color /= float(spp);
+
+    vec3 accumulated = color;
+    if (pc.frameCount > 0u) {
+        vec3 previous = imageLoad(outputImage, pixelCoord).rgb;
+        accumulated = (previous * float(pc.frameCount) + color) / float(pc.frameCount + 1u);
+    }
+
+    imageStore(outputImage, pixelCoord, vec4(accumulated, 1.0)); 
+}

@@ -1,0 +1,82 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ENABLE_WCSPH
+#include "fluid/pbf_common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= numFluidParticles) return;
+
+    float density = particlesOut[i].Velocity.w;
+    if (density == 0.0) return;
+
+    vec3 p = particlesOut[i].Location.xyz;
+    vec3 v = particlesOut[i].Velocity.xyz;
+    float w = particlesOut[i].Location.w;
+    float r = sphRadius * 0.25;
+
+    vec3 a = wcsphExternalForce[i].xyz / density;
+
+    float maxA = max(0.0, wcsphParams.w);
+    if (maxA > 0.0) {
+        float lenA = length(a);
+        if (lenA > maxA) {
+            a *= (maxA / max(lenA, 1e-6));
+        }
+    }
+
+    v += dt * a;
+    p += dt * v;
+
+    bool ghostsEnabled = (numParticles > numFluidParticles);
+
+    float restitutionSide = ghostsEnabled ? 0.0 : 0.05;
+    float restitutionBottom = ghostsEnabled ? 0.0 : 0.0;
+    float frictionSide = ghostsEnabled ? 0.999 : 0.995;
+    float frictionBottom = ghostsEnabled ? 0.995 : 0.99;
+
+    if (p.x < boxClampX.x + r) {
+        p.x = boxClampX.x + r;
+        if (ghostsEnabled) { if (v.x < 0.0) v.x = 0.0; }
+        else { if (v.x < 0.0) v.x *= -restitutionSide; }
+        v.y *= frictionSide; v.z *= frictionSide;
+    } else if (p.x > boxClampX.y - r) {
+        p.x = boxClampX.y - r;
+        if (ghostsEnabled) { if (v.x > 0.0) v.x = 0.0; }
+        else { if (v.x > 0.0) v.x *= -restitutionSide; }
+        v.y *= frictionSide; v.z *= frictionSide;
+    }
+
+    if (p.y < boxClampY.x + r) {
+        p.y = boxClampY.x + r;
+        if (ghostsEnabled) { if (v.y < 0.0) v.y = 0.0; }
+        else { if (v.y < 0.0) v.y *= -restitutionBottom; }
+        v.x *= frictionBottom; v.z *= frictionBottom;
+    } else if (p.y > boxClampY.y - r) {
+        p.y = boxClampY.y - r;
+        if (ghostsEnabled) { if (v.y > 0.0) v.y = 0.0; }
+        else { if (v.y > 0.0) v.y *= -restitutionSide; }
+        v.x *= frictionSide; v.z *= frictionSide;
+    }
+
+    if (p.z < boxClampZ.x + r) {
+        p.z = boxClampZ.x + r;
+        if (ghostsEnabled) { if (v.z < 0.0) v.z = 0.0; }
+        else { if (v.z < 0.0) v.z *= -restitutionSide; }
+        v.x *= frictionSide; v.y *= frictionSide;
+    } else if (p.z > boxClampZ.y - r) {
+        p.z = boxClampZ.y - r;
+        if (ghostsEnabled) { if (v.z > 0.0) v.z = 0.0; }
+        else { if (v.z > 0.0) v.z *= -restitutionSide; }
+        v.x *= frictionSide; v.y *= frictionSide;
+    }
+
+    Particle outP;
+    outP.Location = vec4(p, w);
+    outP.Velocity = vec4(v, density);
+    outP.DeltaLocation = vec4(0.0);
+    outP.TmpVelocity = vec4(particlesOut[i].Velocity.xyz, 0.0);
+    particlesOut[i] = outP;
+}
