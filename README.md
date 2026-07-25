@@ -1,4 +1,5 @@
-![Uploading image.png…]()
+<img width="839" height="498" alt="截图20260725195433" src="https://github.com/user-attachments/assets/500bc521-09b0-4789-b8a1-fd4d7813cfdf" />
+
 
 # VulkanGraphicsLab
 
