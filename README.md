@@ -1,3 +1,5 @@
+![Uploading image.png…]()
+
 # VulkanGraphicsLab
 
 A Vulkan-based real-time rendering and simulation project supporting model viewing, PBR rendering, hardware ray tracing, and GPU-driven scene experiments.
